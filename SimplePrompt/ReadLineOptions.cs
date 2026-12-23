@@ -70,7 +70,7 @@ public record class ReadLineOptions
     /// <summary>
     /// Gets the input prompt. Defaults to <c>&gt; </c>.
     /// </summary>
-    /// <remarks>May contain newlines; input starts on the last prompt line.</remarks>
+    /// <remarks>May contain newlines, tabs, and escape sequences such as colors; input starts on the last prompt line.</remarks>
     public string Prompt { get; init; } = "> ";
 
     /// <summary>

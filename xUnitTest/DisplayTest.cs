@@ -1,8 +1,6 @@
 // Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
-using System.Text;
 using SimplePrompt;
-using SimplePrompt.Internal;
 
 namespace xUnitTest;
 
@@ -42,7 +40,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task DeletingAnEmptyMiddleLineKeepsTheCaret()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var task = fixture.ReadLineAsync(new() { MultilineDelimiter = "|", KeyInputHook = fixture.SettleHook });
         fixture.Type("|");
         fixture.Key(ConsoleKey.Enter);
@@ -64,7 +62,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task ShrinkingTheLastLineClearsItsFreedRow()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var text = new string('a', SimpleConsole.WindowWidth - 3) + "日";
         var task = fixture.ReadLineAsync(new() { Prompt = string.Empty, KeyInputHook = fixture.SettleHook });
         fixture.Type(text + "日"); // The second wide character wraps to the next row.
@@ -82,7 +80,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task ClearingMaskedInputErasesTheMask()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var task = fixture.ReadLineAsync(new() { Prompt = "pw> ", MaskingCharacter = '*', KeyInputHook = fixture.SettleHook });
         fixture.Type("secret");
         fixture.Key(ConsoleKey.U, control: true);
@@ -99,7 +97,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task PromptLineOfWindowWidthKeepsTheInputBelowIt()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var header = new string('p', SimpleConsole.WindowWidth);
         var task = fixture.ReadLineAsync(new() { Prompt = header + "\n> ", KeyInputHook = fixture.SettleHook });
         fixture.Type("x");
@@ -116,7 +114,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task OutputOfWindowWidthKeepsItsLastCharacterAndTheCursor()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var width = SimpleConsole.WindowWidth;
         fixture.Console.WriteLine(new string('-', width));
         fixture.AssertCursor(terminal);
@@ -141,7 +139,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [InlineData("12\tlink", "12      link")]
     public async Task CursorSkipsEscapeSequencesAndFollowsControlCharacters(string text, string expected)
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         fixture.Console.Write(text);
         fixture.AssertCursor(terminal);
         Assert.Equal(expected.Length, terminal.Left);
@@ -172,7 +170,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task NewLineStartsBelowAWrappedLastLine()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var width = SimpleConsole.WindowWidth;
         var text = new string('x', width + 5);
         var task = fixture.ReadLineAsync(new() { MultilineDelimiter = "|", KeyInputHook = fixture.SettleHook });
@@ -195,7 +193,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task RejectedWrappedInputStaysAboveTheNewPrompt()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var width = SimpleConsole.WindowWidth;
         var task = fixture.ReadLineAsync(new()
         {
@@ -227,7 +225,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
         var width = SimpleConsole.WindowWidth;
         var maskingCharacter = masked ? '*' : default;
         string[] characters = ["a", "b", "日", "😀"];
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var task = fixture.ReadLineAsync(new()
         {
             Prompt = prompt,
@@ -292,7 +290,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
 
             await fixture.Settle();
             history.Add(action);
-            this.AssertScreen(terminal, maskingCharacter, $"Seed {seed}, step {step}, actions {string.Join(",", history)}");
+            fixture.AssertScreen(terminal, $"Seed {seed}, step {step}, actions {string.Join(",", history)}");
         }
 
         fixture.Key(ConsoleKey.Escape);
@@ -302,7 +300,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task WrappedWideCharacterClearsTheLastColumn()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var text = new string('a', SimpleConsole.WindowWidth - 1) + "日"; // The first row ends one column short.
         var task = fixture.ReadLineAsync(new() { Prompt = string.Empty, KeyInputHook = fixture.SettleHook });
         fixture.Type(text);
@@ -310,7 +308,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
         fixture.Type("b"); // Fills the first row, so that the last column displays 'a'.
         fixture.Key(ConsoleKey.Backspace); // The first row becomes short again.
         await fixture.Settle();
-        this.AssertScreen(terminal, default, nameof(this.WrappedWideCharacterClearsTheLastColumn));
+        fixture.AssertScreen(terminal, nameof(this.WrappedWideCharacterClearsTheLastColumn));
 
         fixture.Key(ConsoleKey.Enter);
         Assert.Equal(text, await fixture.Wait(task));
@@ -319,14 +317,14 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task RowShortenedBeforeTheCaretClearsItsLastColumn()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         var text = new string('a', SimpleConsole.WindowWidth - 2) + "x";
         var task = fixture.ReadLineAsync(new() { Prompt = string.Empty, KeyInputHook = fixture.SettleHook });
         fixture.Type(text + "y日");
         fixture.Key(ConsoleKey.LeftArrow);
         fixture.Key(ConsoleKey.Backspace); // Removes 'y' in the last column; the wide character does not fit there.
         await fixture.Settle();
-        this.AssertScreen(terminal, default, nameof(this.RowShortenedBeforeTheCaretClearsItsLastColumn));
+        fixture.AssertScreen(terminal, nameof(this.RowShortenedBeforeTheCaretClearsItsLastColumn));
 
         fixture.Key(ConsoleKey.Enter);
         Assert.Equal(text + "日", await fixture.Wait(task));
@@ -335,7 +333,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task LinePushedBelowTheWindowScrollsIt()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         for (var i = 0; i < SimpleConsole.WindowHeight; i++)
         {// Start on the last row.
             fixture.Console.WriteLine();
@@ -350,7 +348,7 @@ public class DisplayTest(SimpleConsoleFixture fixture)
         fixture.Key(ConsoleKey.End);
         fixture.Type(new string('x', width)); // The first line grows and pushes the last line below the window.
         await fixture.Settle();
-        this.AssertScreen(terminal, default, nameof(this.LinePushedBelowTheWindowScrollsIt));
+        fixture.AssertScreen(terminal, nameof(this.LinePushedBelowTheWindowScrollsIt));
         Assert.Equal("# next", terminal.GetRow(terminal.Height - 1));
 
         fixture.Key(ConsoleKey.DownArrow);
@@ -358,70 +356,5 @@ public class DisplayTest(SimpleConsoleFixture fixture)
         fixture.Type("|");
         fixture.Key(ConsoleKey.Enter);
         Assert.Equal("|" + new string('x', width) + "\nnext|", await fixture.Wait(task));
-    }
-
-    private static string GetDisplayedText(SimpleTextLine line, SimpleTextRow row, char maskingCharacter)
-    {
-        var builder = new StringBuilder();
-        for (var i = row.Start; i < row.End; i++)
-        {
-            if (maskingCharacter != default && i >= line.PromptLength)
-            {
-                builder.Append(maskingCharacter, line.WidthArray[i]);
-            }
-            else
-            {
-                builder.Append(line.CharArray[i]);
-            }
-        }
-
-        return builder.ToString().TrimEnd();
-    }
-
-    /// <summary>
-    /// Checks the cursor and that every row of the active read, and the row below it, display what the lines contain.
-    /// </summary>
-    /// <param name="terminal">The terminal.</param>
-    /// <param name="maskingCharacter">The masking character of the read.</param>
-    /// <param name="message">The message describing the state.</param>
-    private void AssertScreen(VirtualTerminal terminal, char maskingCharacter, string message)
-    {
-        fixture.AssertCursor(terminal);
-        Assert.True(fixture.Console.TryGetActiveInstance(out var instance), message);
-        var bottom = 0;
-        foreach (var line in instance.LineList)
-        {
-            foreach (var row in line.Rows)
-            {
-                if (row.Top >= 0)
-                {
-                    var expected = GetDisplayedText(line, row, maskingCharacter);
-                    Assert.True(expected == terminal.GetRow(row.Top), $"{message}: row {row.Top} displays \"{terminal.GetRow(row.Top)}\" instead of \"{expected}\".");
-                }
-
-                bottom = row.Top + 1;
-            }
-        }
-
-        if (bottom < terminal.Height)
-        {
-            Assert.True(terminal.GetRow(bottom).Length == 0, $"{message}: row {bottom} below the input displays \"{terminal.GetRow(bottom)}\".");
-        }
-    }
-
-    /// <summary>
-    /// Waits for idle, moves the cursor to the start of a line, and creates a terminal from there.
-    /// </summary>
-    /// <returns>The terminal.</returns>
-    private async Task<VirtualTerminal> StartAtLineStart()
-    {
-        await fixture.WaitForIdle();
-        if (SimpleConsole.CursorLeft > 0)
-        {
-            fixture.Console.WriteLine();
-        }
-
-        fixture.ClearOutput();
-        return fixture.CreateTerminal();
     }
 }

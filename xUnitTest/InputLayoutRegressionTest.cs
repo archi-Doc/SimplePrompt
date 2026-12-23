@@ -179,6 +179,24 @@ public class InputLayoutRegressionTest(SimpleConsoleFixture fixture)
     }
 
     [Fact]
+    public void LinesAreDescribedByTheirFirstRow()
+    {
+        var instance = ReadLineInstance.Rent(fixture.Console, new(), TestContext.Current.CancellationToken);
+        try
+        {
+            instance.Prepare();
+            instance.ProcessInput(default, new string('a', SimpleConsole.WindowWidth) + "bc");
+            var line = instance.LineList[0];
+            Assert.Equal("aabc", line.Rows[1].ToString());
+            Assert.Equal($"2 lines: > {new string('a', SimpleConsole.WindowWidth - 2)}", line.ToString());
+        }
+        finally
+        {
+            ReadLineInstance.Return(instance);
+        }
+    }
+
+    [Fact]
     public void ClearingLongPromptDoesNotAllocateRows()
     {
         var prompt = new string('p', (SimpleConsole.WindowWidth * 40) + 3);

@@ -340,6 +340,49 @@ public class WriteTest(SimpleConsoleFixture fixture)
     }
 
     [Fact]
+    public async Task ConsoleOutWritesWhatOtherWritersWrite()
+    {
+        await fixture.WaitForIdle();
+        Action<TextWriter>[] actions =
+        [
+            static x => x.Write(-1.5m), static x => x.WriteLine(-1.5m), static x => x.Write(-2.5d), static x => x.WriteLine(-2.5d),
+            static x => x.Write(-3.5f), static x => x.WriteLine(-3.5f), static x => x.Write(-4), static x => x.WriteLine(-4),
+            static x => x.Write(5u), static x => x.WriteLine(5u), static x => x.Write(-6L), static x => x.WriteLine(-6L),
+            static x => x.Write(7ul), static x => x.WriteLine(7ul), static x => x.Write(true), static x => x.WriteLine(true),
+            static x => x.Write('c'), static x => x.WriteLine('c'), static x => x.WriteLine(),
+            static x => x.Write(new Rune('r')), static x => x.WriteLine(new Rune('r')),
+            static x => x.Write(new Rune(0x1F600)), static x => x.WriteLine(new Rune(0x1F600)),
+            static x => x.Write((char[]?)null), static x => x.WriteLine((char[]?)null),
+            static x => x.Write((string?)null), static x => x.WriteLine((string?)null),
+            static x => x.Write((object?)null), static x => x.WriteLine((object?)null),
+            static x => x.Write(new Version(1, 2)), static x => x.WriteLine(new Version(1, 2)),
+            static x => x.Write((StringBuilder?)null), static x => x.WriteLine((StringBuilder?)null),
+            static x => x.Write("{0}{1}{2}{3}", new object[] { 1, "b", 'c', 4.5 }), static x => x.WriteLine("{0}{1}{2}{3}", new object[] { 1, "b", 'c', 4.5 }),
+            static x => x.Write("{0}{1}{2}{3}", 1, "b", 'c', 4.5), static x => x.WriteLine("{0}{1}{2}{3}", 1, "b", 'c', 4.5),
+            static x => x.WriteAsync("async"), static x => x.WriteLineAsync("async"), static x => x.Flush(),
+        ];
+
+        for (var i = 0; i < actions.Length; i++)
+        {
+            using var writer = new StringWriter(fixture.ConsoleOut.FormatProvider);
+            actions[i](writer);
+            fixture.ClearOutput();
+            actions[i](fixture.ConsoleOut);
+            var output = fixture.TakeOutput().Replace("\e[K", string.Empty, StringComparison.Ordinal);
+            Assert.True(writer.ToString() == output, $"Action {i}: \"{output}\"");
+        }
+    }
+
+    [Fact]
+    public async Task SpanOverloadsWriteTheText()
+    {
+        await fixture.WaitForIdle();
+        this.AssertWrite("span", () => fixture.Console.Write("span".AsSpan()));
+        this.AssertWrite($"{Green}span\e[K{Reset}", () => fixture.Console.Write("span".AsSpan(), ConsoleColor.Green));
+        this.AssertWrite($"{Green}line\e[K{Environment.NewLine}{Reset}", () => fixture.Console.WriteLine("line".AsSpan(), ConsoleColor.Green));
+    }
+
+    [Fact]
     public async Task ConsoleOutWriteLineWhileReadLineIsInProgress()
     {
         await fixture.WaitForIdle();

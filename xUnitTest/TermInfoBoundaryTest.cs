@@ -78,6 +78,35 @@ public class TermInfoBoundaryTest
         Assert.Null(database.GetExtendedString("kUP5"));
     }
 
+    [Theory]
+    [InlineData(12)] // Booleans
+    [InlineData(14)] // Numbers
+    [InlineData(18)] // Offsets
+    [InlineData(20)] // String table
+    public void NegativeExtendedSectionSizesAreIgnored(int index)
+    {
+        var data = BuildMixedDatabase(false);
+        BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(index), -1);
+        Assert.False(new TermInfo.Database("test", data).HasExtendedStrings);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(30)]
+    public void TruncatedExtendedSectionsAreIgnored(int length)
+    {
+        var data = BuildMixedDatabase(false);
+        Assert.False(new TermInfo.Database("test", data[..^length]).HasExtendedStrings);
+    }
+
+    [Fact]
+    public void UnterminatedExtendedStringIsIgnored()
+    {
+        var data = BuildMixedDatabase(false);
+        data.AsSpan(data.Length - 18).Replace((byte)0, (byte)'X'); // The extended string table
+        Assert.False(new TermInfo.Database("test", data).HasExtendedStrings);
+    }
+
     [Fact]
     public void ExtendedSpanLookupDoesNotAllocate()
     {

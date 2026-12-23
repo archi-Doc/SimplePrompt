@@ -52,4 +52,38 @@ internal static partial class Interop
         [LibraryImport(SystemNative, EntryPoint = "SystemNative_GetControlCharacters")]
         internal static unsafe partial void GetControlCharacters(Span<Interop.ControlCharacterNames> controlCharacterNames, Span<byte> controlCharacterValues, int controlCharacterLength, out byte posixDisableValue);
     }
+
+    internal static partial class Kernel32
+    {
+        private const string Library = "kernel32.dll";
+        private const int StandardOutputHandle = -11;
+        private const uint VirtualTerminalProcessing = 0x0004;
+
+        /// <summary>
+        /// Lets the Windows console interpret escape sequences, which consoles other than Windows Terminal display as text by default.
+        /// </summary>
+        /// <remarks>
+        /// Does nothing if standard output is redirected. Other modes are kept; in particular, disabling the automatic
+        /// carriage return would affect the programs which write to the same console later.
+        /// </remarks>
+        internal static void EnableVirtualTerminalProcessing()
+        {
+            var handle = GetStdHandle(StandardOutputHandle);
+            if (GetConsoleMode(handle, out var mode) && (mode & VirtualTerminalProcessing) == 0)
+            {
+                SetConsoleMode(handle, mode | VirtualTerminalProcessing);
+            }
+        }
+
+        [LibraryImport(Library)]
+        private static partial nint GetStdHandle(int standardHandle);
+
+        [LibraryImport(Library)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool GetConsoleMode(nint consoleHandle, out uint mode);
+
+        [LibraryImport(Library)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool SetConsoleMode(nint consoleHandle, uint mode);
+    }
 }

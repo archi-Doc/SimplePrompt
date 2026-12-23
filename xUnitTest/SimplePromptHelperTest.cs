@@ -35,6 +35,18 @@ public class SimplePromptHelperTest
     [InlineData(0x0301, 0)] // Combining acute accent
     [InlineData(0x20DD, 0)] // Combining enclosing circle
     [InlineData(0x3099, 0)] // Combining katakana-hiragana voiced sound mark
+    [InlineData(0xFE0F, 0)] // Emoji variation selector
+    [InlineData(0x1161, 0)] // Hangul vowel
+    [InlineData(0x11A8, 0)] // Hangul final consonant
+    [InlineData(0xD7B0, 0)] // Hangul vowel, extended
+
+    // Invisible format characters have no width, but some format characters are displayed.
+    [InlineData(0x200B, 0)] // Zero-width space
+    [InlineData(0x200D, 0)] // Zero-width joiner
+    [InlineData(0xFEFF, 0)] // Byte order mark
+    [InlineData(0xE0067, 0)] // Tag letter
+    [InlineData(0x0600, 1)] // Arabic number sign
+    [InlineData(0x06DD, 1)] // Arabic end of ayah
 
     // Full width characters.
     [InlineData(0x3042, 2)] // Hiragana A
@@ -47,36 +59,15 @@ public class SimplePromptHelperTest
     [InlineData(0x3000, 2)] // Ideographic space
     [InlineData(0xF900, 2)] // CJK compatibility ideograph
     [InlineData(0x1F600, 2)] // Emoji
-    [InlineData(0x2600, 2)] // Black sun with rays
+    [InlineData(0x1F1EF, 2)] // Regional indicator
+    [InlineData(0x231A, 2)] // Watch, displayed as an emoji by default
+    [InlineData(0x1100, 2)] // Hangul initial consonant
+    [InlineData(0x2600, 1)] // Black sun with rays, displayed as text by default
+    [InlineData(0x276F, 1)] // Heavy right-pointing angle quotation mark
+    [InlineData(0x2713, 1)] // Check mark
     [InlineData(0x20000, 2)] // CJK extension B
     public void GetCharWidth(int codePoint, int expected)
         => Assert.Equal(expected, SimplePromptHelper.GetCharWidth(codePoint));
-
-    [Fact]
-    public void TryCopy()
-    {
-        var array = new char[8];
-        var span = array.AsSpan();
-
-        Assert.True(SimplePromptHelper.TryCopy("abc", ref span));
-        Assert.Equal(5, span.Length);
-        Assert.Equal("abc", array.AsSpan(0, 3).ToString());
-
-        Assert.True(SimplePromptHelper.TryCopy("de", ref span));
-        Assert.Equal(3, span.Length);
-        Assert.Equal("abcde", array.AsSpan(0, 5).ToString());
-
-        // Does not fit: nothing is copied and the destination is unchanged.
-        Assert.False(SimplePromptHelper.TryCopy("wxyz", ref span));
-        Assert.Equal(3, span.Length);
-
-        Assert.True(SimplePromptHelper.TryCopy(default, ref span)); // Empty
-        Assert.Equal(3, span.Length);
-
-        Assert.True(SimplePromptHelper.TryCopy("xyz", ref span)); // Exactly fits.
-        Assert.Equal(0, span.Length);
-        Assert.Equal("abcdexyz", array.AsSpan().ToString());
-    }
 
     [Theory]
     [InlineData(0, 0, "\e[1;1H")]

@@ -1,7 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics.CodeAnalysis;
-using System.Runtime.CompilerServices;
 
 namespace SimplePrompt.Internal;
 
@@ -67,57 +66,40 @@ internal sealed class SimpleTextLocation
         this.ResetZero();
     }
 
+    /// <summary>
+    /// Moves the caret and the cursor to the start or the end of the input in the specified line.
+    /// </summary>
+    /// <param name="line">The line.</param>
+    /// <param name="cursorOperation">The cursor operation.</param>
+    /// <param name="lastPosition">Whether to move to the end.</param>
+    /// <returns><see langword="false"/> if the line does not accept input.</returns>
     public bool Reset(SimpleTextLine line, CursorOperation cursorOperation = CursorOperation.None, bool lastPosition = false)
     {
-        if (line.IsInput && line.Rows.Count > 0)
-        {
-            this.LineIndex = line.Index;
-            if (lastPosition)
-            {
-                this.RowIndex = line.Rows.Count - 1;
-                var row = line.Rows[this.RowIndex];
-                this.ArrayPosition = row.End;
-                this.CursorPosition = row.Width;
-                this.LocationToCursor(row, cursorOperation);
-            }
-            else
-            {
-                this.RowIndex = line.InitialRowIndex;
-                this.ArrayPosition = line.PromptLength;
-                this.CursorPosition = line.InitialCursorPosition;
-                this.LocationToCursor(line.Rows[this.RowIndex], cursorOperation);
-            }
-
-            return true;
-        }
-        else
+        if (!line.IsInput)
         {
             return false;
         }
+
+        this.LineIndex = line.Index;
+        this.SetPosition(line, lastPosition ? line.TotalLength : line.PromptLength);
+        this.LocationToCursor(line, cursorOperation);
+        return true;
     }
 
-    public void LocationToCursor()
+    /// <summary>
+    /// Moves the caret within the current line. The cursor does not move.
+    /// </summary>
+    /// <param name="arrayPosition">The UTF-16 position in the line.</param>
+    public void SetPosition(int arrayPosition)
     {
-        if ((uint)this.LineIndex >= (uint)this.readLineInstance.LineList.Count)
+        if (this.TryGetLine(out var line))
         {
-            this.Reset();
-            return;
+            this.SetPosition(line, arrayPosition);
         }
-
-        var line = this.readLineInstance.LineList[this.LineIndex];
-        if ((uint)this.RowIndex >= (uint)line.Rows.Count)
-        {
-            this.Reset();
-            return;
-        }
-
-        var row = line.Rows[this.RowIndex];
-        this.LocationToCursor(row);
     }
 
     public void MoveFirst()
     {
-        this.RowIndex = 0;
         if (this.TryGetLine(out var line))
         {
             this.Reset(line);
@@ -126,59 +108,30 @@ internal sealed class SimpleTextLocation
 
     public void MoveLast()
     {
-        if (!this.TryGetLine(out var line))
+        if (this.TryGetLine(out var line))
         {
-            return;
+            this.Reset(line, lastPosition: true);
         }
-
-        if (line.Rows.Count == 0)
-        {
-            return;
-        }
-
-        this.RowIndex = line.Rows.Count - 1;
-        var row = line.Rows[this.RowIndex];
-        this.ArrayPosition = line.TotalLength;
-        this.CursorPosition = row.Width;
-
-        this.LocationToCursor(row);
     }
 
     public bool MoveLeft(bool moveCursor)
     {
-        if (!this.TryGetLineAndRow(out var line, out var row))
+        if (!this.TryGetLine(out var line) ||
+            this.ArrayPosition <= line.PromptLength)
         {
             return false;
         }
 
-        if (this.ArrayPosition <= line.PromptLength)
+        var position = this.ArrayPosition - 1;
+        if (line.IsSecondHalf(position))
         {
-            return false;
+            position--;
         }
 
-        int length;
-        if (char.IsLowSurrogate(line.CharArray[this.ArrayPosition - 1]) &&
-            this.ArrayPosition > 1 &&
-            char.IsHighSurrogate(line.CharArray[this.ArrayPosition - 2]))
-        {
-            length = 2;
-        }
-        else
-        {
-            length = 1;
-        }
-
-        this.ArrayPosition -= length;
-        if (line.TryGetRowFromArrayPosition(this.ArrayPosition, out var targetRow))
-        {
-            row = targetRow;
-            this.RowIndex = row.Index;
-            this.CursorPosition = row.ArrayPositionToCursorPosition(this.ArrayPosition);
-        }
-
+        this.SetPosition(line, position);
         if (moveCursor)
         {
-            this.LocationToCursor(row);
+            this.LocationToCursor(line, CursorOperation.None);
         }
 
         return true;
@@ -186,48 +139,20 @@ internal sealed class SimpleTextLocation
 
     public void MoveRight()
     {
-        if (!this.TryGetLineAndRow(out var line, out var row))
+        if (!this.TryGetLine(out var line) ||
+            this.ArrayPosition >= line.TotalLength)
         {
             return;
         }
 
-        if (this.ArrayPosition >= line.TotalLength)
+        var position = this.ArrayPosition + 1;
+        if (position < line.TotalLength && line.IsSecondHalf(position))
         {
-            return;
+            position++;
         }
 
-        int length, width;
-        if (char.IsHighSurrogate(line.CharArray[this.ArrayPosition]) &&
-            (this.ArrayPosition + 1) < line.TotalLength &&
-            char.IsLowSurrogate(line.CharArray[this.ArrayPosition + 1]))
-        {
-            length = 2;
-            width = line.WidthArray[this.ArrayPosition] + line.WidthArray[this.ArrayPosition + 1];
-        }
-        else
-        {
-            length = 1;
-            width = line.WidthArray[this.ArrayPosition];
-        }
-
-        this.ArrayPosition += length;
-        this.CursorPosition += width;
-        if (this.ArrayPosition >= row.End)
-        {
-            var nextRowIndex = this.RowIndex + 1;
-            if (nextRowIndex < line.Rows.Count)
-            {
-                this.RowIndex = nextRowIndex;
-                this.CursorPosition = 0;
-                row = line.Rows[nextRowIndex];
-            }
-            else
-            {
-                this.CursorPosition = row.Width;
-            }
-        }
-
-        this.LocationToCursor(row);
+        this.SetPosition(line, position);
+        this.LocationToCursor(line, CursorOperation.None);
     }
 
     public void MoveHorizontal(bool up)
@@ -246,8 +171,7 @@ internal sealed class SimpleTextLocation
             else
             {// Previous line
                 if (this.LineIndex > 0 &&
-                    this.readLineInstance.LineList[this.LineIndex - 1].IsInput &&
-                    this.readLineInstance.LineList[this.LineIndex - 1].Rows.Count > 0)
+                    this.readLineInstance.LineList[this.LineIndex - 1].IsInput)
                 {
                     this.LineIndex--;
                     line = this.readLineInstance.LineList[this.LineIndex];
@@ -263,8 +187,7 @@ internal sealed class SimpleTextLocation
             }
             else
             {// Next line
-                if (this.readLineInstance.LineList.Count > 0 &&
-                    this.LineIndex < this.readLineInstance.LineList.Count - 1)
+                if (this.LineIndex < this.readLineInstance.LineList.Count - 1)
                 {
                     this.LineIndex++;
                     line = this.readLineInstance.LineList[this.LineIndex];
@@ -274,72 +197,24 @@ internal sealed class SimpleTextLocation
         }
 
         row = line.Rows[this.RowIndex];
-        var cursorPosition = this.CursorPosition;
-        row.TrimCursorPosition(ref cursorPosition, out var arrayPosition);
-        this.ArrayPosition = arrayPosition;
-        this.CursorPosition = cursorPosition;
-
-        this.LocationToCursor(row);
-    }
-
-    public void Advance(int lengthDiff)
-    {
-        this.ArrayPosition += lengthDiff;
-        var line = this.readLineInstance.LineList[this.LineIndex];
-        if (line.TryGetRowFromArrayPosition(this.ArrayPosition, out var row))
-        {
-            this.RowIndex = row.Index;
-            this.CursorPosition = row.ArrayPositionToCursorPosition(this.ArrayPosition);
-        }
+        this.SetPosition(line, row.GetNearestInputPosition(this.CursorPosition));
+        this.LocationToCursor(line, CursorOperation.None);
     }
 
     public void MoveToEnd()
     {
-        if (this.readLineInstance.LineList.Count == 0)
-        {
-            return;
-        }
-
         this.LineIndex = this.readLineInstance.LineList.Count - 1;
-        var line = this.readLineInstance.LineList[this.LineIndex];
-        if (line.Rows.Count == 0)
-        {
-            return;
-        }
-
-        this.RowIndex = line.Rows.Count - 1;
-        var row = line.Rows[this.RowIndex];
-
-        this.ArrayPosition = row.End;
-        this.CursorPosition = row.Width;
-
-        this.LocationToCursor();
+        this.MoveLast();
     }
 
     public void ChangeLine(int diff)
     {
-        if (this.readLineInstance.LineList.Count == 0)
+        var lineList = this.readLineInstance.LineList;
+        var nextLine = Math.Min(Math.Max(this.LineIndex + diff, 0), lineList.Count - 1);
+        if (nextLine >= 0 && nextLine != this.LineIndex)
         {
-            return;
+            this.Reset(lineList[nextLine]);
         }
-
-        var nextLine = this.LineIndex + diff;
-        if (nextLine < 0)
-        {
-            nextLine = 0;
-        }
-
-        if (nextLine >= this.readLineInstance.LineList.Count)
-        {
-            nextLine = this.readLineInstance.LineList.Count - 1;
-        }
-
-        if (this.LineIndex == nextLine)
-        {
-            return;
-        }
-
-        this.Reset(this.readLineInstance.LineList[nextLine]);
     }
 
     public void Initialize(SimpleConsole simpleConsole, ReadLineInstance readLineInstance)
@@ -354,88 +229,56 @@ internal sealed class SimpleTextLocation
         this.readLineInstance = default!;
     }
 
+    /// <summary>
+    /// Moves the cursor to the caret, whose row and column are updated because the line may have been wrapped again.
+    /// </summary>
+    /// <param name="cursorOperation">The cursor operation.</param>
     internal void Restore(CursorOperation cursorOperation)
     {
-        if (!this.TryGetLine(out var line) ||
-            !line.TryGetRowFromArrayPosition(this.ArrayPosition, out var row))
+        if (this.TryGetLine(out var line) &&
+            this.SetPosition(line, this.ArrayPosition))
+        {
+            this.LocationToCursor(line, cursorOperation);
+        }
+        else
         {
             this.Reset(cursorOperation);
-            return;
-        }
-
-        this.RowIndex = row.Index;
-        this.CursorPosition = row.ArrayPositionToCursorPosition(this.ArrayPosition);
-        var top = Math.Max(0, row.Top);
-        top = top >= this.simpleConsole._windowHeight ? this.simpleConsole._windowHeight - 1 : top;
-        var left = this.CursorPosition;
-        left = left >= this.simpleConsole._windowWidth ? this.simpleConsole._windowWidth - 1 : left;
-
-        if (this.simpleConsole._cursorTop != top ||
-            this.simpleConsole._cursorLeft != left ||
-            cursorOperation is CursorOperation.Hide or CursorOperation.ForceSet)
-        {
-            this.simpleConsole.SetCursorPosition(left, top, cursorOperation);
-        }
-        else if (cursorOperation == CursorOperation.Show)
-        {
-            this.simpleConsole.ShowCursor();
         }
     }
 
+    /// <summary>
+    /// Moves the cursor to the end of the last line. The caret does not move.
+    /// </summary>
     internal void CursorLast()
     {
-        if (this.readLineInstance.LineList.Count == 0)
+        if (this.readLineInstance.LineList.Count > 0)
         {
-            return;
-        }
-
-        var line = this.readLineInstance.LineList[this.readLineInstance.LineList.Count - 1];
-        var top = line.Top + line.Height - 1;
-        var left = 0;
-        if (line.Rows.Count > 0)
-        {
-            left = line.Rows[line.Rows.Count - 1].Width;
-        }
-
-        if (this.simpleConsole._cursorTop != top ||
-            this.simpleConsole._cursorLeft != left)
-        {
-            this.simpleConsole.SetCursorPosition(left, top, CursorOperation.None);
+            var line = this.readLineInstance.LineList[this.readLineInstance.LineList.Count - 1];
+            var row = line.Rows[line.Rows.Count - 1];
+            this.simpleConsole.SetCursorPosition(row.Width, row.Top, CursorOperation.None);
         }
     }
 
-    private void LocationToCursor(SimpleTextRow row, CursorOperation cursorOperation = CursorOperation.None)
+    private bool SetPosition(SimpleTextLine line, int arrayPosition)
     {
-        if (this.ArrayPosition < row.Start ||
-            row.End < this.ArrayPosition)
+        if (!line.TryGetRowFromArrayPosition(arrayPosition, out var row))
         {
-            row = row.Line.Rows[row.Line.InitialRowIndex];
-            this.RowIndex = row.Index;
-            this.ArrayPosition = row.Line.PromptLength;
-            this.CursorPosition = row.Line.InitialCursorPosition;
+            return false;
         }
 
-        var top = row.Line.Top + this.RowIndex;
-        top = top < 0 ? 0 : top;
-        top = top >= this.simpleConsole._windowHeight ? this.simpleConsole._windowHeight - 1 : top;
+        this.ArrayPosition = arrayPosition;
+        this.RowIndex = row.Index;
+        this.CursorPosition = row.ArrayPositionToCursorPosition(arrayPosition);
+        return true;
+    }
 
+    private void LocationToCursor(SimpleTextLine line, CursorOperation cursorOperation)
+    {// The column can be at the right margin (before a combining mark) and the row can be above the window.
         var left = this.CursorPosition;
         // left = left < 0 ? 0 : left;
-        left = left >= this.simpleConsole._windowWidth ? this.simpleConsole._windowWidth - 1 : left;
-
-        if (this.simpleConsole._cursorTop != top ||
-            this.simpleConsole._cursorLeft != left ||
-            cursorOperation is CursorOperation.Hide or CursorOperation.ForceSet)
-        {
-            this.simpleConsole.SetCursorPosition(left, top, cursorOperation);
-        }
-        else if (cursorOperation == CursorOperation.Show)
-        {
-            this.simpleConsole.ShowCursor();
-        }
+        this.simpleConsole.SetCursorPosition(left, line.Top + this.RowIndex, cursorOperation);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ResetZero()
     {
         this.LineIndex = 0;

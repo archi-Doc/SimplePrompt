@@ -123,11 +123,6 @@ internal sealed class ReadLineInstance
 
     public string? ProcessInput(ConsoleKeyInfo keyInfo, ReadOnlySpan<char> charBuffer)
     {
-        if (this.CurrentLocation.LineIndex >= this.LineList.Count)
-        {
-            return string.Empty;
-        }
-
         var line = this.LineList[this.CurrentLocation.LineIndex];
         if (line.ProcessInternal(keyInfo, charBuffer))
         {// Exit input mode and return the concatenated string.
@@ -184,7 +179,7 @@ internal sealed class ReadLineInstance
                     line.Top = previousLine.Top + previousLine.Height;
 
                     this.simpleConsole.WriteNewLine();
-                    line.Redraw();
+                    line.Draw(0, true, CursorOperation.None);
                     this.CurrentLocation.Reset(line);
 
                     return null;
@@ -270,41 +265,43 @@ internal sealed class ReadLineInstance
         }
     }
 
-    public void HeightChanged(SimpleTextLine line, int diff)
+    /// <summary>
+    /// Moves and draws the lines below a line whose height has changed. Rows above the window are displayed again if there is room.
+    /// </summary>
+    /// <param name="index">The index of the first line to be moved.</param>
+    /// <param name="diff">The number of rows to move down, or up if negative.</param>
+    /// <remarks>The caller moves the cursor to the caret.</remarks>
+    public void MoveLines(int index, int diff)
     {
-        var index = line.Index;
-        if (index < 0 || index >= this.LineList.Count || this.LineList[index] != line)
-        {
-            return;
+        var lastLine = this.LineList[this.LineList.Count - 1];
+        if (diff > 0 && index < this.LineList.Count)
+        {// The lines may move below the window.
+            this.simpleConsole.ScrollToFit(lastLine.Top + lastLine.Height + diff);
         }
 
-        if (diff > 0)
-        {
-            this.simpleConsole.ClearRow(line.Top + line.Height - 1);
-            if (index < this.LineList.Count - 1)
-            {// The following lines move down, possibly below the window.
-                var lastLine = this.LineList[this.LineList.Count - 1];
-                this.simpleConsole.ScrollToFit(lastLine.Top + lastLine.Height + diff);
-            }
-        }
-
-        var top = line.Top + line.Height;
-        for (var i = index + 1; i < this.LineList.Count; i++)
+        for (var i = index; i < this.LineList.Count; i++)
         {
             this.LineList[i].Top += diff;
-            this.LineList[i].Redraw();
-            top = this.LineList[i].Top + this.LineList[i].Height;
         }
 
-        if (diff < 0)
-        {// Clear the rows freed below the last line.
-            for (var i = 0; i < -diff; i++)
+        var previousBottom = lastLine.Top + lastLine.Height - diff;
+        if (diff < 0 && this.LineList[0].Top < 0)
+        {
+            this.simpleConsole.SetCursorPosition(0, 0, CursorOperation.Hide);
+            this.Redraw();
+        }
+        else
+        {
+            for (var i = index; i < this.LineList.Count; i++)
             {
-                this.simpleConsole.ClearRow(top++);
+                this.LineList[i].Draw(0, true, CursorOperation.Hide);
             }
         }
 
-        this.CurrentLocation.Restore(CursorOperation.None);
+        for (var i = lastLine.Top + lastLine.Height; i < previousBottom; i++)
+        {// Clear the rows freed below the last line.
+            this.simpleConsole.ClearRow(i);
+        }
     }
 
     public void TryDeleteLine(int index, bool backspace)
@@ -316,43 +313,40 @@ internal sealed class ReadLineInstance
         }
 
         var lineToDelete = this.LineList[index];
-        var dif = -lineToDelete.Height;
+        var height = lineToDelete.Height;
         this.LineList.RemoveAt(index);
+        SimpleTextLine.Return(lineToDelete);
         for (var i = index; i < this.LineList.Count; i++)
         {
-            var line = this.LineList[i];
-            line.Index = i;
-            line.Top += dif;
-            line.Redraw();
+            this.LineList[i].Index = i;
         }
 
-        SimpleTextLine.Return(lineToDelete);
-
-        this.ClearLastLine(dif);
-
-        if (backspace)
-        {
-            if (index > 0)
-            {
-                index--;
-            }
-        }
-        else
-        {
-            if (this.LineList.Count > 0 &&
-                index > (this.LineList.Count - 1))
-            {
-                index = this.LineList.Count - 1;
-                backspace = true;
-            }
-        }
-
-        if (this.LineList.Count <= this.FirstInputIndex + 1)
+        if (this.LineList.Count == this.FirstInputIndex + 1)
         {
             this.Mode = ReadLineMode.Singleline;
         }
 
-        this.CurrentLocation.Reset(this.LineList[index], CursorOperation.None, backspace);
+        this.MoveLines(index, -height);
+
+        if (backspace || index == this.LineList.Count)
+        {// The end of the previous line
+            this.CurrentLocation.Reset(this.LineList[index - 1], CursorOperation.Show, true);
+        }
+        else
+        {
+            this.CurrentLocation.Reset(this.LineList[index], CursorOperation.Show);
+        }
+    }
+
+    /// <summary>
+    /// Wraps every line at the current window width.
+    /// </summary>
+    public void ArrangeRows()
+    {
+        foreach (var x in this.LineList)
+        {
+            x.Rows[0].Arrange();
+        }
     }
 
     /// <summary>
@@ -396,23 +390,15 @@ internal sealed class ReadLineInstance
     public int GetRemainingLength()
         => this.Options.MaxInputLength - this.GetTotalInputLength();
 
+    /// <summary>
+    /// Moves the cursor to the start of the first line.
+    /// </summary>
+    /// <param name="cursorOperation">The cursor operation.</param>
     public void ResetCursor(CursorOperation cursorOperation)
     {
-        if (this.LineList.Count == 0)
+        if (this.LineList.Count > 0)
         {
-            return;
-        }
-
-        var top = this.LineList[0].Top;
-        if (cursorOperation is CursorOperation.Hide or CursorOperation.ForceSet ||
-            this.simpleConsole._cursorTop != top ||
-            this.simpleConsole._cursorLeft != 0)
-        {
-            this.simpleConsole.SetCursorPosition(0, top, cursorOperation);
-        }
-        else if (cursorOperation == CursorOperation.Show)
-        {
-            this.simpleConsole.ShowCursor();
+            this.simpleConsole.SetCursorPosition(0, this.LineList[0].Top, cursorOperation);
         }
     }
 
@@ -437,172 +423,76 @@ internal sealed class ReadLineInstance
         this.ReleaseLines();
     }
 
-    public void Redraw()
+    /// <summary>
+    /// Draws the prompt and input from the cursor, which must be at the beginning of a row, and leaves the cursor at the end of the input.
+    /// </summary>
+    /// <param name="includeHiddenRows">
+    /// Whether to write all rows of input taller than the window, so that the first ones scroll out of it.
+    /// By default they are omitted, since they have been displayed before and would be repeated in the scrollback.
+    /// </param>
+    public void Redraw(bool includeHiddenRows = false)
     {
         if (this.LineList.Count == 0)
         {
             return;
         }
 
-        var capacity = 0;
-        foreach (var line in this.LineList)
+        var hiddenRows = 0;
+        if (!includeHiddenRows)
         {
-            capacity = checked(capacity + line.PromptLength + (this.Options.MaskingCharacter == default ? line.InputLength : line.InputWidth) + line.Height + 64);
-        }
-
-        var windowBuffer = SimpleConsole.RentWindowBuffer(capacity);
-        var span = windowBuffer.AsSpan();
-        var colorSpan = this.simpleConsole.GetColorEscapeCode(this.Options.InputColor);
-
-        var y = this.simpleConsole._cursorTop;
-        for (var i = 0; i < this.LineList.Count; i++)
-        {
-            var line = this.LineList[i];
-            if (i > 0)
+            foreach (var x in this.LineList)
             {
-                SimplePromptHelper.TryCopy(ConsoleHelper.NewLineSpan, ref span);
+                hiddenRows += x.Height;
             }
 
-            line.CopyText(ref span, 0, line.TotalLength, colorSpan);
-            if (colorSpan.Length > 0)
-            {
-                SimplePromptHelper.TryCopy(ConsoleHelper.ResetAttributesSpan, ref span); // Reset color
-            }
-
-            if (line.EndsWithEmptyRow)
-            {
-                SimplePromptHelper.TryCopy(SimplePromptHelper.ForceNewLineCursor, ref span);
-            }
-
-            SimplePromptHelper.TryCopy(ConsoleHelper.EraseToEndOfLineSpan, ref span);
-
-            line.Top = y;
-            y += line.Height;
+            hiddenRows = Math.Max(0, hiddenRows - this.simpleConsole._windowHeight);
         }
 
-        this.TrackCursorAtEnd();
-        var scroll = y - this.simpleConsole._windowHeight;
-        if (scroll > 0)
+        var top = this.simpleConsole._cursorTop - hiddenRows;
+        var newLine = false;
+        foreach (var x in this.LineList)
         {
-            this.simpleConsole.Scroll(scroll, true);
+            x.Top = top;
+            top += x.Height;
+            if (hiddenRows >= x.Height)
+            {
+                hiddenRows -= x.Height;
+                continue;
+            }
+
+            if (newLine)
+            {
+                this.RawConsole.WriteInternal(ConsoleHelper.NewLineSpan);
+            }
+
+            var row = x.Rows[hiddenRows];
+            hiddenRows = 0;
+            newLine = true;
+            x.WriteText(row.Start, row);
+            this.RawConsole.WriteInternal(ConsoleHelper.EraseToEndOfLineSpan);
         }
 
-        this.RawConsole.WriteInternal(windowBuffer.AsSpan(0, windowBuffer.Length - span.Length));
-        SimpleConsole.ReturnWindowBuffer(windowBuffer);
+        var lastRows = this.LineList[this.LineList.Count - 1].Rows;
+        this.simpleConsole.TrackCursor(lastRows[lastRows.Count - 1].Width, top - 1);
     }
 
     internal void Prepare()
     {
-        var top = this.simpleConsole._cursorTop;
+        // For a multi-line prompt, multiple SimpleTextLine instances are created and the input follows the last one.
         var prompt = this.Options.Prompt.AsSpan();
-        var lineIndex = 0;
-        char[]? windowBuffer = null;
-        while (true)
+        int index;
+        while ((index = BaseHelper.IndexOfLfOrCrLf(prompt, out var newLineLength)) >= 0)
         {
-            // For a multi-line prompt, multiple SimpleTextLine instances are created and each line is assigned accordingly.
-            var index = BaseHelper.IndexOfLfOrCrLf(prompt, out var newLineLength);
-            SimpleTextLine line;
-            ReadOnlySpan<char> currentPrompt;
-            var isInput = false;
-            if (index < 0)
-            {
-                currentPrompt = prompt;
-                isInput = true;
-            }
-            else
-            {
-                currentPrompt = prompt.Slice(0, index);
-                prompt = prompt.Slice(index + newLineLength);
-            }
-
-            line = SimpleTextLine.Rent(this.simpleConsole, this, lineIndex, currentPrompt, isInput);
-            lineIndex++;
-
-            this.LineList.Add(line);
-            line.Top = top;
-            top += line.Height;
-
-            var capacity = checked(currentPrompt.Length + line.Height + 64);
-            if (windowBuffer is null || windowBuffer.Length < capacity)
-            {
-                if (windowBuffer is not null)
-                {
-                    SimpleConsole.ReturnWindowBuffer(windowBuffer);
-                }
-
-                windowBuffer = SimpleConsole.RentWindowBuffer(capacity);
-            }
-
-            var span = windowBuffer.AsSpan();
-
-            if (lineIndex == 1)
-            {// Hide the cursor during the initial rendering.
-                SimplePromptHelper.TryCopy(ConsoleHelper.HideCursorSpan, ref span);
-            }
-
-            line.CopyText(ref span, 0, line.PromptLength, default);
-            if (line.EndsWithEmptyRow)
-            {// Complete the deferred wrap of a full row, as Redraw() does, so that the line occupies its empty row.
-                SimplePromptHelper.TryCopy(SimplePromptHelper.ForceNewLineCursor, ref span);
-            }
-
-            if (isInput)
-            {
-                SimplePromptHelper.TryCopy(ConsoleHelper.EraseToEndOfLineSpan, ref span);
-            }
-            else
-            {
-                SimplePromptHelper.TryCopy(ConsoleHelper.EraseToEndOfLineAndNewLineSpan, ref span);
-            }
-
-            if (isInput)
-            {// Show the cursor during the final rendering.
-                SimplePromptHelper.TryCopy(ConsoleHelper.ShowCursorSpan, ref span);
-            }
-
-            this.RawConsole.WriteInternal(windowBuffer.AsSpan(0, windowBuffer.Length - span.Length));
-
-            if (isInput)
-            {// Input
-                this.FirstInputIndex = lineIndex - 1;
-                break;
-            }
+            this.LineList.Add(SimpleTextLine.Rent(this.simpleConsole, this, this.LineList.Count, prompt.Slice(0, index), false));
+            prompt = prompt.Slice(index + newLineLength);
         }
 
-        if (windowBuffer is not null)
-        {
-            SimpleConsole.ReturnWindowBuffer(windowBuffer);
-        }
+        this.FirstInputIndex = this.LineList.Count;
+        this.LineList.Add(SimpleTextLine.Rent(this.simpleConsole, this, this.LineList.Count, prompt, true));
 
-        this.TrackCursorAtEnd();
-        this.Scroll();
-
-        this.CurrentLocation.Reset();
-    }
-
-    internal void Scroll()
-    {
-        if (this.LineList.Count == 0)
-        {
-            return;
-        }
-
-        var line = this.LineList[^1];
-        var scroll = line.Top + line.Height - this.simpleConsole._windowHeight;
-        if (scroll > 0)
-        {
-            this.simpleConsole.Scroll(scroll, true);
-        }
-    }
-
-    /// <summary>
-    /// Sets the tracked cursor to the end of the last line, where the terminal cursor is after the lines are written.
-    /// </summary>
-    private void TrackCursorAtEnd()
-    {
-        var line = this.LineList[this.LineList.Count - 1];
-        this.simpleConsole._cursorLeft = line.Rows[line.Rows.Count - 1].Width;
-        this.simpleConsole._cursorTop = line.Top + line.Height - 1;
+        this.RawConsole.WriteInternal(ConsoleHelper.HideCursorSpan);
+        this.Redraw(true);
+        this.CurrentLocation.Reset(CursorOperation.Show);
     }
 
     private void ReleaseLines()
@@ -613,20 +503,5 @@ internal sealed class ReadLineInstance
         }
 
         this.LineList.Clear();
-    }
-
-    private void ClearLastLine(int dif)
-    {
-        if (this.LineList.Count == 0)
-        {
-            return;
-        }
-
-        var line = this.LineList[this.LineList.Count - 1];
-        var top = line.Top + line.Height;
-        for (var i = 0; i < -dif; i++)
-        {// ClearRow() keeps the terminal cursor where the tracked cursor is.
-            this.simpleConsole.ClearRow(top + i);
-        }
     }
 }

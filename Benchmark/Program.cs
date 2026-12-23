@@ -10,7 +10,10 @@ using System.Linq;
 using System.Reflection;
 using Arc.Threading;
 using BenchmarkDotNet.Attributes;
+using BenchmarkDotNet.Configs;
+using BenchmarkDotNet.Jobs;
 using BenchmarkDotNet.Running;
+using BenchmarkDotNet.Toolchains.InProcess.Emit;
 using FastSerialization;
 
 #pragma warning disable SA1401 // Fields should be private
@@ -31,7 +34,9 @@ public class Program
             typeof(HotPathBenchmark),
         ]);
 
-        switcher.Run(args);
+        // BenchmarkDotNet 0.15.8 cannot build benchmarks for .NET 11, so run them in this process.
+        var config = DefaultConfig.Instance.AddJob(Job.Default.WithToolchain(InProcessEmitToolchain.Instance).AsMutator());
+        switcher.Run(args, config);
     }
 
     public static void DebugRun<T>()

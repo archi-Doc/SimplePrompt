@@ -87,6 +87,19 @@ public class TermInfoTest
     public void TruncatedHeader(int length)
         => Assert.Throws<InvalidOperationException>(() => new TermInfo.Database("test", new byte[length]));
 
+    [Theory]
+    [InlineData(2)] // Names
+    [InlineData(4)] // Booleans
+    [InlineData(6)] // Numbers
+    [InlineData(8)] // String offsets
+    [InlineData(10)] // String table
+    public void NegativeSectionSize(int index)
+    {
+        var data = BuildTerminfo([(TermInfo.WellKnownStrings.KeyUp, "\e[A")]);
+        data[index + 1] = 0xFF;
+        Assert.Throws<InvalidOperationException>(() => new TermInfo.Database("test", data));
+    }
+
     [Fact]
     public void TruncatedSections()
     {
@@ -186,6 +199,23 @@ public class TermInfoTest
         }
     }
 
+    [Fact]
+    public void DatabaseFactoryRejectsTruncatedFilesAndIgnoresDirectories()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "SimplePrompt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(directory, "t", "test-directory"));
+        try
+        {
+            File.WriteAllBytes(Path.Combine(directory, "t", "test"), new byte[11]);
+            Assert.Throws<InvalidOperationException>(() => TermInfo.DatabaseFactory.ReadDatabase("test", directory));
+            Assert.Null(TermInfo.DatabaseFactory.ReadDatabase("test-directory", directory));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(null, "directory")]
     [InlineData("test", null)]
@@ -227,6 +257,14 @@ public class TermInfoTest
         AssertKey(formatStrings, "\e[1;3A", ConsoleKey.UpArrow, alt: true);
     }
 
+    /// <summary>
+    /// Builds a legacy (16 bit) terminfo binary without extended capabilities.
+    /// </summary>
+    /// <param name="strings">The well-known string capabilities.</param>
+    /// <returns>The terminfo binary.</returns>
+    internal static byte[] BuildTerminfo(params (TermInfo.WellKnownStrings Key, string Value)[] strings)
+        => BuildTerminfo(strings, null);
+
     private static void AssertKey(TerminalFormatStrings formatStrings, string format, ConsoleKey key, bool shift = false, bool alt = false, bool control = false)
     {
         Assert.True(formatStrings.KeyFormatToConsoleKey.TryGetValue(format, out var keyInfo));
@@ -235,9 +273,6 @@ public class TermInfoTest
         Assert.Equal(alt, (keyInfo.Modifiers & ConsoleModifiers.Alt) != 0);
         Assert.Equal(control, (keyInfo.Modifiers & ConsoleModifiers.Control) != 0);
     }
-
-    private static byte[] BuildTerminfo(params (TermInfo.WellKnownStrings Key, string Value)[] strings)
-        => BuildTerminfo(strings, null);
 
     /// <summary>
     /// Builds a legacy (16 bit) terminfo binary.

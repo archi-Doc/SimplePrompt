@@ -41,6 +41,16 @@ if (terminal)
     {
         Check(output.ToString().Contains("TERMINAL-OUTPUT", StringComparison.Ordinal), "Output bypassed the captured writer.");
     }
+
+    // On Unix, every write to the terminal locks Console.Out, whereas Console.WriteLine() locks it before SimpleConsole.
+    using var cancellation = new CancellationTokenSource();
+    var pending = console.ReadLineAsync(cancellationToken: cancellation.Token);
+    await Task.WhenAll(
+        WriteLines(Console.WriteLine),
+        WriteLines(static text => SimpleConsole.Instance.WriteLine(text)),
+        WriteLines(console.UnderlyingTextWriter.WriteLine)).WaitAsync(TimeSpan.FromSeconds(15));
+    cancellation.Cancel();
+    Check((await Read(pending)).IsCanceled, "Cancellation after concurrent output failed.");
 }
 else
 {
@@ -104,6 +114,15 @@ static void Check(bool condition, string message)
         throw new InvalidOperationException(message);
     }
 }
+
+static Task WriteLines(Action<string> write)
+    => Task.Run(() =>
+    {
+        for (var i = 0; i < 500; i++)
+        {
+            write($"CONCURRENT-OUTPUT {i}");
+        }
+    });
 
 static Task<InputResult> Read(Task<InputResult> task)
     => task.WaitAsync(TimeSpan.FromSeconds(15));

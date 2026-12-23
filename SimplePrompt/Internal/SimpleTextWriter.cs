@@ -67,6 +67,12 @@ internal sealed class SimpleTextWriter : TextWriter
     public override void WriteLine(char value)
         => this.SimpleConsole.WriteLine(value);
 
+    public override void Write(Rune value)
+        => this.WriteRune(value, false);
+
+    public override void WriteLine(Rune value)
+        => this.WriteRune(value, true);
+
     public override void Write(char[]? buffer)
         => this.SimpleConsole.WriteSpan(buffer, false);
 
@@ -171,7 +177,7 @@ internal sealed class SimpleTextWriter : TextWriter
         => this.SimpleConsole.WriteLine();
 
     public override void Flush()
-        => this.UnderlyingTextWriter.Flush();
+        => this.SimpleConsole.FlushOutput();
 
     private static ReadOnlySpan<char> GetBufferSpan(char[] buffer, int index, int count)
     {
@@ -184,6 +190,12 @@ internal sealed class SimpleTextWriter : TextWriter
         }
 
         return buffer.AsSpan(index, count);
+    }
+
+    private void WriteRune(Rune value, bool newLine)
+    {// The base class writes the two characters of a surrogate pair separately.
+        Span<char> buffer = stackalloc char[2];
+        this.SimpleConsole.WriteSpan(buffer.Slice(0, value.EncodeToUtf16(buffer)), newLine);
     }
 
     private void WriteObject(object value, bool newLine)
