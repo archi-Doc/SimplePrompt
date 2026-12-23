@@ -18,12 +18,12 @@ internal enum CursorOperation
     Show,
 
     /// <summary>
-    /// The cursor is hidden after the move.
+    /// The cursor is hidden before the move, which is performed even if the position is unchanged.
     /// </summary>
     Hide,
 
     /// <summary>
-    /// The cursor position is updated even if it is unchanged.
+    /// The move is performed even if the position is unchanged.
     /// </summary>
     ForceSet,
 }

@@ -25,24 +25,19 @@ namespace SimplePrompt;
 /// </remarks>
 public partial class SimpleConsole : IConsoleService // , IDisposable
 {
-    private const int WindowBufferSize = 32 * 1024;
+    private const int MaxQueuedKeys = 32 * 1024;
     private const int InitialWindowWidth = 120;
     private const int InitialWindowHeight = 30;
     private const int MinimumWindowWidth = 30;
     private const int MinimumWindowHeight = 10;
-    private const long AdjustWindowIntervalInMilliseconds = 100;
+    private const int AdjustWindowIntervalInMilliseconds = 100;
+    private const int UnreadableWindowIntervalInMilliseconds = 1000;
+    private const int MaxAdjustWindowRetries = 10;
 
     private static readonly Task<InputResult> CanceledReadTask = Task.FromResult(new InputResult(InputResultKind.Canceled));
     private static readonly Task<InputResult> TerminatedReadTask = Task.FromResult(new InputResult(InputResultKind.Terminated));
 
-    private static readonly Lazy<SimpleConsole> LazyInstance = new(
-        static () =>
-        {
-            var instance = new SimpleConsole();
-            instance.Initialize();
-            return instance;
-        },
-        LazyThreadSafetyMode.ExecutionAndPublication);
+    private static readonly Lazy<SimpleConsole> LazyInstance = new(CreateInstance, LazyThreadSafetyMode.ExecutionAndPublication);
 
     /// <summary>
     /// Gets the singleton console, initialized once on first access.
@@ -63,12 +58,6 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     /// <returns>The escape code.</returns>
     internal ReadOnlySpan<char> GetColorEscapeCode(ConsoleColor color)
         => (this.EnableColor && color != ConsoleHelper.DefaultColor) ? ConsoleHelper.GetForegroundColorEscapeCode(color) : default;
-
-    internal static char[] RentWindowBuffer(int minimumLength = WindowBufferSize)
-        => ArrayPool<char>.Shared.Rent(Math.Max(256, minimumLength));
-
-    internal static void ReturnWindowBuffer(char[] buffer)
-        => ArrayPool<char>.Shared.Return(buffer);
 
     #region FieldAndProperty
 
@@ -117,7 +106,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     /// Gets the output writer captured when this instance was created.
     /// </summary>
     /// <remarks>
-    /// Receives rendered output. Direct writes bypass prompt redrawing and cursor tracking;
+    /// Has the same destination as rendered output. Direct writes bypass prompt redrawing and cursor tracking;
     /// see <see cref="SynchronizeCursorPosition"/>.
     /// </remarks>
     public TextWriter UnderlyingTextWriter => this.simpleTextWriter.UnderlyingTextWriter;
@@ -139,10 +128,22 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     internal RawConsole RawConsole { get; }
 
     /// <summary>
+    /// Gets the writer which receives rendered output. Used only within the lock of this console.
+    /// </summary>
+    internal TextWriter OutputWriter { get; }
+
+    /// <summary>
     /// Gets or sets the function that reads the console's cursor position relative to the window, or returns null if it cannot be read.<br/>
+    /// The argument specifies whether the terminal may be queried on Unix. The reply arrives on stdin, so only initialization and the worker,
+    /// which reads key input from stdin, may query it.<br/>
     /// Tests replace it, since their output does not reach the console.
     /// </summary>
-    internal Func<(int Left, int Top)?> CursorPositionReader { get; set; } = static () => GetConsoleCursorPosition(false);
+    internal Func<bool, (int Left, int Top)?> CursorPositionReader { get; set; } = GetConsoleCursorPosition;
+
+    /// <summary>
+    /// Gets or sets the function that reads the console's window size, or returns null if it cannot be read.
+    /// </summary>
+    internal Func<(int Width, int Height)?> WindowSizeReader { get; set; } = GetConsoleWindowSize;
 
     internal int _windowWidth;
     internal int _windowHeight;
@@ -156,45 +157,36 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     private readonly ConcurrentQueue<string?> concurrentTextQueue = new();
     private readonly ConcurrentQueue<ConsoleKeyInfo> concurrentKeyQueue = new();
     private readonly Queue<ConsoleKeyInfo> inputKeyQueue = new(); // Not thread-safe, but it is only used by Process().
-    private readonly PosixSignalRegistration? posixSignalRegistration;
 
-    private readonly Lock syncObject = new();
+    private readonly Lock syncObject = new(); // Output must not be written within this lock alone; see EnterOutputScope().
     private readonly List<ReadLineInstance> instanceList = [];
 
+    private PosixSignalRegistration? posixSignalRegistration;
     private ConsoleKeyInfo? deferredKey;
-    private long adjustWindowTime;
+    private char pendingHighSurrogate;
+    private long nextAdjustWindowTime;
+    private int adjustWindowRetries;
     private volatile bool windowResized;
 
     #endregion
 
-    private SimpleConsole()
+    /// <summary>
+    /// Initializes a new instance of the <see cref="SimpleConsole"/> class, which does not affect the console
+    /// until <see cref="Initialize"/> is called. Tests use such instances to call <see cref="Process"/> themselves.
+    /// </summary>
+    /// <param name="underlyingTextWriter">The writer to be provided as <see cref="UnderlyingTextWriter"/>.</param>
+    /// <param name="outputWriter">The writer which receives rendered output, or null to use <paramref name="underlyingTextWriter"/>.</param>
+    internal SimpleConsole(TextWriter underlyingTextWriter, TextWriter? outputWriter = null)
     {
-        try
-        {
-            Console.OutputEncoding = System.Text.Encoding.UTF8;
-        }
-        catch
-        {
-        }
-
-        this.simpleTextWriter = new(this, Console.Out);
+        this._windowWidth = InitialWindowWidth;
+        this._windowHeight = InitialWindowHeight;
+        this.simpleTextWriter = new(this, underlyingTextWriter);
+        this.OutputWriter = outputWriter ?? underlyingTextWriter;
         this.simpleTextReader = new(this);
         this.RawConsole = new(this);
         this.simpleArrange = new(this);
         this.DefaultReadLineOptions = new();
         this.worker = new(this);
-
-        try
-        {
-#pragma warning disable CA1416 // Validate platform compatibility
-            // Rearrange on the next poll of the worker. Querying the cursor here would race with the worker,
-            // which reads the terminal's reply from stdin as key input.
-            this.posixSignalRegistration = PosixSignalRegistration.Create(PosixSignal.SIGWINCH, _ => this.windowResized = true);
-#pragma warning restore CA1416 // Validate platform compatibility
-        }
-        catch
-        {
-        }
     }
 
     /// <summary>
@@ -213,7 +205,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     public Task<InputResult> ReadLineAsync(ReadLineOptions? options = default, CancellationToken cancellationToken = default)
     {
         options ??= this.DefaultReadLineOptions;
-        using (this.syncObject.EnterScope())
+        using (this.EnterOutputScope())
         {
             if (this.worker.IsTerminated || this.ExecutionGroup?.IsTerminated == true)
             {
@@ -233,11 +225,9 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
                 }
             }
 
-            // Prepare the window only for a new read; canceled and shared reads need no terminal queries.
-            this.PrepareWindow();
-            if (this.instanceList.Count > 0)
+            if (this.TryGetActiveInstance(out var activeInstance))
             {
-                this.instanceList[^1].CurrentLocation.CursorLast();
+                activeInstance.CurrentLocation.CursorLast();
             }
             else if (this.TryReadCursorPosition(out var cursor))
             {// Output that bypassed this instance, such as a child process sharing the console, may have moved the cursor.
@@ -267,7 +257,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     /// <remarks>Scrollback behavior depends on the terminal; clearing scrollback is not guaranteed.</remarks>
     public void Clear(bool clearScreenBuffer)
     {
-        using (this.syncObject.EnterScope())
+        using (this.EnterOutputScope())
         {
             if (clearScreenBuffer)
             {
@@ -285,14 +275,10 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
             else
             {
                 this.RawConsole.WriteInternal("\e[2J"); // Erase the entire screen.
-                this.SetCursorPosition(0, 0, CursorOperation.None);
+                this.SetCursorPosition(0, 0, CursorOperation.ForceSet);
             }
 
-            if (this.TryGetActiveInstance(out var currentInstance))
-            {
-                currentInstance.Redraw();
-                currentInstance.CurrentLocation.Restore(CursorOperation.None);
-            }
+            this.RedrawActiveInstance(true);
         }
     }
 
@@ -314,7 +300,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     /// </remarks>
     public bool SynchronizeCursorPosition()
     {
-        using (this.syncObject.EnterScope())
+        using (this.EnterOutputScope())
         {
             if (!this.TryReadCursorPosition(out var cursor))
             {
@@ -327,15 +313,14 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
             }
 
             (this._cursorLeft, this._cursorTop) = cursor;
-            if (this.TryGetActiveInstance(out var activeInstance))
+            if (this.instanceList.Count > 0)
             {// The output overwrote or scrolled the input, so draw it again below the output.
                 if (this._cursorLeft > 0)
                 {
                     this.WriteNewLine();
                 }
 
-                activeInstance.Redraw();
-                activeInstance.CurrentLocation.Restore(CursorOperation.Show);
+                this.RedrawActiveInstance();
             }
 
             return true;
@@ -349,7 +334,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     /// <remarks>
     /// Consumed only while the active read's input is empty; otherwise it remains queued.
     /// Bypasses key hooks but still applies input limits, multiline rules, and <see cref="ReadLineOptions.SubmitHook"/>.
-    /// Embedded newlines are text, not separate Enter key events.
+    /// Embedded newlines are text, not separate Enter key events. Control characters are kept in the result but not displayed.
     /// </remarks>
     public void EnqueueLine(string? text)
     {
@@ -637,7 +622,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
 
     internal void Abort()
     {
-        using (this.syncObject.EnterScope())
+        using (this.EnterOutputScope())
         {
             if (this.TryGetActiveInstance(out var activeInstance))
             {// New line
@@ -647,7 +632,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
 
             foreach (var x in this.instanceList)
             {
-                x.TaskCompletionSource.SetResult(new(InputResultKind.Terminated));
+                x.TaskCompletionSource.TrySetResult(new(InputResultKind.Terminated));
                 ReadLineInstance.Return(x);
             }
 
@@ -666,17 +651,17 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
 
             // Detect window resize.
             var current = Environment.TickCount64;
-            if (this.windowResized ||
-                (current - this.adjustWindowTime) >= AdjustWindowIntervalInMilliseconds)
+            var windowResized = this.windowResized;
+            if (windowResized || current >= this.nextAdjustWindowTime)
             {
                 this.windowResized = false;
-                this.adjustWindowTime = current;
-                this.AdjustWindow();
+                var interval = this.AdjustWindow(windowResized) ? AdjustWindowIntervalInMilliseconds : UnreadableWindowIntervalInMilliseconds;
+                this.nextAdjustWindowTime = current + interval;
             }
 
             // Bound each poll and leave excess active input at its source until there is room.
             // Idle input still uses the fixed retention limit in EnqueueKeyInput.
-            var remainingKeys = this.IsReadLineInProgress ? WindowBufferSize - this.inputKeyQueue.Count : WindowBufferSize;
+            var remainingKeys = this.IsReadLineInProgress ? MaxQueuedKeys - this.inputKeyQueue.Count : MaxQueuedKeys;
 
             // Read key -> InputKeyQueue
             while (remainingKeys > 0 && this.RawConsole.TryRead(out keyInfo))
@@ -693,7 +678,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
             }
 
             // Get the current instance
-            using (this.syncObject.EnterScope())
+            using (this.EnterOutputScope())
             {
                 for (var i = 0; i < this.instanceList.Count - 1; i++)
                 {// If there are any canceled instances among the pending ReadLineInstances, notify and remove them.
@@ -701,7 +686,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
                     if (instance.CancellationToken.IsCancellationRequested)
                     {
                         this.instanceList.RemoveAt(i--);
-                        instance.TaskCompletionSource.SetResult(new(InputResultKind.Canceled));
+                        instance.TaskCompletionSource.TrySetResult(new(InputResultKind.Canceled));
                         ReadLineInstance.Return(instance);
                     }
                 }
@@ -794,7 +779,7 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
                     }
                 }
 
-                using (this.syncObject.EnterScope())
+                using (this.EnterOutputScope())
                 {
                     if (!this.IsActiveInstance(currentInstance))
                     {// Retry the unhandled key against the new read without applying the global hook twice.
@@ -832,24 +817,12 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
             return;
 
 CompleteInstance:
-            using (this.syncObject.EnterScope())
-            {
-                if (this.IsActiveInstance(currentInstance))
-                {// Move below the input. If another read has started meanwhile, the lines are left as they are.
-                    currentInstance.CurrentLocation.MoveToEnd();
-                    this.WriteNewLine();
-                }
-
-                this.RemoveInstance(currentInstance);
-            }
-
-            currentInstance.TaskCompletionSource.SetResult(inputResult);
-            ReadLineInstance.Return(currentInstance);
+            this.CompleteRead(currentInstance, inputResult, null);
 
             string? ProcessCharacters(ConsoleKeyInfo keyInfo)
             {// Inserts the accumulated characters and processes the key.
              // Without a key, a trailing high surrogate is kept until its low surrogate arrives, so that a surrogate pair is never split.
-                using var scope = this.syncObject.EnterScope();
+                using var scope = this.EnterOutputScope();
                 if (!this.IsActiveInstance(currentInstance))
                 {
                     return null;
@@ -892,7 +865,7 @@ CompleteInstance:
                 var newResult = submitHook(result);
                 if (newResult is null)
                 {// Rejected by the hook delegate: keep the rejected input and prompt again below it.
-                    using (this.syncObject.EnterScope())
+                    using (this.EnterOutputScope())
                     {
                         if (this.IsActiveInstance(currentInstance))
                         {
@@ -900,7 +873,7 @@ CompleteInstance:
                             this.WriteNewLine();
                             currentInstance.Reset();
                             currentInstance.Redraw();
-                            currentInstance.CurrentLocation.Reset();
+                            currentInstance.CurrentLocation.Reset(CursorOperation.Show);
                         }
                         else
                         {// Another read has started meanwhile; this one is redrawn when it becomes active again.
@@ -914,22 +887,12 @@ CompleteInstance:
         }
         catch (Exception exception)
         {
-            using (this.syncObject.EnterScope())
+            using (this.EnterOutputScope())
             {
-                if (currentInstance is null)
+                if (currentInstance is not null || this.TryGetActiveInstance(out currentInstance))
                 {
-                    this.TryGetActiveInstance(out currentInstance);
+                    this.CompleteRead(currentInstance, default, exception);
                 }
-
-                if (currentInstance is null || !this.instanceList.Contains(currentInstance))
-                {
-                    return;
-                }
-
-                var completion = currentInstance.TaskCompletionSource;
-                this.RemoveInstance(currentInstance);
-                ReadLineInstance.Return(currentInstance);
-                completion.TrySetException(exception);
             }
         }
     }
@@ -949,62 +912,82 @@ CompleteInstance:
         var top = this._cursorTop;
         var windowWidth = this._windowWidth;
         var atMargin = false;
+        var displayedWidth = 0; // The width of the last character.
 
         for (var i = 0; i < text.Length; i++)
         {
-            int width;
             var c = text[i];
-            if (c == '\e')
+            if (c is >= ' ' and <= '~')
+            {// ASCII characters
+                var length = text.Slice(i).IndexOfAnyExcept(SimplePromptHelper.PrintableAsciiCharacters);
+                if (length < 0)
+                {
+                    length = text.Length - i;
+                }
+
+                top += Math.DivRem(left + length, windowWidth, out left);
+                atMargin = left == 0;
+                displayedWidth = 1;
+                i += length - 1;
+                continue;
+            }
+            else if (c == '\e')
             {// Escape sequences do not move the cursor.
                 i = SimplePromptHelper.GetEscapeSequenceEnd(text, i);
                 continue;
             }
-            else if (c == '\r')
+            else if (c is '\r' or '\b')
             {
                 if (atMargin)
-                {// The deferred wrap has not taken place, so the cursor returns to the row of the text.
+                {// The deferred wrap has not taken place, so the cursor is still in the last column of the text.
                     top--;
+                    left = windowWidth - 1;
                     atMargin = false;
                 }
 
-                left = 0;
+                left = c == '\r' ? 0 : Math.Max(0, left - 1);
+                displayedWidth = 0;
                 continue;
             }
             else if (c == '\t')
             {
                 if (!atMargin)
                 {// Next tab stop (every 8 columns), without wrapping.
-                    left = Math.Min((left | 7) + 1, windowWidth - 1);
+                    left = Math.Min(((left / SimplePromptHelper.TabWidth) + 1) * SimplePromptHelper.TabWidth, windowWidth - 1);
                 }
 
+                displayedWidth = 0;
                 continue;
             }
-            else if (char.IsHighSurrogate(c) && (i + 1) < text.Length && char.IsLowSurrogate(text[i + 1]))
+
+            int codePoint = c;
+            if (char.IsHighSurrogate(c) && (i + 1) < text.Length && char.IsLowSurrogate(text[i + 1]))
             {// A surrogate pair occupies the width of a single character.
-                width = SimplePromptHelper.GetCharWidth(char.ConvertToUtf32(c, text[++i]));
-            }
-            else
-            {
-                width = SimplePromptHelper.GetCharWidth(c);
+                codePoint = char.ConvertToUtf32(c, text[++i]);
             }
 
+            var width = SimplePromptHelper.GetCharWidth(codePoint, ref displayedWidth);
             if (width == 0)
             {// Control characters and combining marks.
                 continue;
             }
 
-            atMargin = false;
             left += width;
-            if (left == windowWidth)
+            if (left < windowWidth)
+            {
+                atMargin = false;
+            }
+            else if (left == windowWidth)
             {
                 left = 0;
                 top++;
                 atMargin = true;
             }
-            else if (left > windowWidth)
+            else
             {// A wide character that does not fit wraps to the next row.
                 left = width;
                 top++;
+                atMargin = false;
             }
         }
 
@@ -1014,17 +997,27 @@ CompleteInstance:
             top++;
         }
 
-        this._cursorLeft = left;
-        this._cursorTop = top;
+        this.TrackCursor(left, top);
+        return atMargin;
+    }
+
+    /// <summary>
+    /// Sets the tracked cursor after output that has moved the terminal cursor, and scrolls if it is below the window.
+    /// </summary>
+    /// <param name="cursorLeft">The zero-based column.</param>
+    /// <param name="cursorTop">The zero-based row, relative to the window before the output.</param>
+    internal void TrackCursor(int cursorLeft, int cursorTop)
+    {
+        this._cursorLeft = cursorLeft;
+        this._cursorTop = cursorTop;
 
         // Scroll if needed.
-        var scroll = top - this._windowHeight + 1;
+        var scroll = cursorTop - this._windowHeight + 1;
         if (scroll > 0)
         {
-            this.Scroll(scroll, true);
+            this._cursorTop -= scroll;
+            this.Scroll(scroll);
         }
-
-        return atMargin;
     }
 
     /// <summary>
@@ -1033,20 +1026,7 @@ CompleteInstance:
     internal void WriteNewLine()
     {
         this.RawConsole.WriteInternal(ConsoleHelper.NewLineSpan);
-        this.NewLineCursor();
-    }
-
-    internal void NewLineCursor()
-    {
-        this._cursorLeft = 0;
-        this._cursorTop++;
-
-        // Scroll if needed.
-        var scroll = this._cursorTop - this._windowHeight + 1;
-        if (scroll > 0)
-        {
-            this.Scroll(scroll, true);
-        }
+        this.TrackCursor(0, this._cursorTop + 1);
     }
 
     /// <summary>
@@ -1062,68 +1042,54 @@ CompleteInstance:
             return;
         }
 
-        var windowBuffer = SimpleConsole.RentWindowBuffer(checked((scroll * ConsoleHelper.NewLineSpan.Length) + 64));
-        var buffer = windowBuffer.AsSpan();
-        SimplePromptHelper.TryCopySetCursor(ref buffer, 0, this._windowHeight - 1);
+        this.SetCursorPosition(0, this._windowHeight - 1, CursorOperation.Hide);
         for (var i = 0; i < scroll; i++)
         {
-            SimplePromptHelper.TryCopy(ConsoleHelper.NewLineSpan, ref buffer);
+            this.RawConsole.WriteInternal(ConsoleHelper.NewLineSpan);
         }
 
-        this.RawConsole.WriteInternal(windowBuffer.AsSpan(0, windowBuffer.Length - buffer.Length));
-        SimpleConsole.ReturnWindowBuffer(windowBuffer);
-
-        this._cursorLeft = 0;
-        this._cursorTop = this._windowHeight - 1;
-        this.Scroll(scroll, false);
+        this.Scroll(scroll);
     }
 
-    internal void Scroll(int scroll, bool moveCursor)
+    private void Scroll(int scroll)
     {
-        if (moveCursor)
-        {
-            this._cursorTop -= scroll;
-        }
-
         if (this.TryGetActiveInstance(out var activeInstance))
         {
-            foreach (var y in activeInstance.LineList)
+            foreach (var x in activeInstance.LineList)
             {
-                y.Top -= scroll;
+                x.Top -= scroll;
             }
         }
     }
 
-    internal void ShowCursor()
-    {
-        this.RawConsole.WriteInternal(ConsoleHelper.ShowCursorSpan);
-    }
-
+    /// <summary>
+    /// Moves the cursor within the window unless it is already there, and changes its visibility if specified.
+    /// </summary>
+    /// <param name="cursorLeft">The zero-based column, limited to the window.</param>
+    /// <param name="cursorTop">The zero-based row, limited to the window.</param>
+    /// <param name="cursorOperation">The cursor operation.</param>
     internal void SetCursorPosition(int cursorLeft, int cursorTop, CursorOperation cursorOperation)
-    {// Move and show cursor.
-        if (cursorLeft > (this._windowWidth - 1))
+    {
+        cursorLeft = Math.Min(cursorLeft, this._windowWidth - 1);
+        cursorTop = Math.Clamp(cursorTop, 0, this._windowHeight - 1);
+        if (cursorOperation == CursorOperation.Hide)
         {
-            cursorLeft = this._windowWidth - 1;
+            this.RawConsole.WriteInternal(ConsoleHelper.HideCursorSpan);
         }
 
-        Span<char> windowBuffer = stackalloc char[64];
-        var buffer = windowBuffer;
-
-        SimplePromptHelper.TryCopySetCursor(ref buffer, cursorLeft, cursorTop);
+        if (this._cursorLeft != cursorLeft ||
+            this._cursorTop != cursorTop ||
+            cursorOperation is CursorOperation.Hide or CursorOperation.ForceSet)
+        {
+            this.RawConsole.WriteCursorPosition(cursorLeft, cursorTop);
+            this._cursorLeft = cursorLeft;
+            this._cursorTop = cursorTop;
+        }
 
         if (cursorOperation == CursorOperation.Show)
         {
-            SimplePromptHelper.TryCopy(ConsoleHelper.ShowCursorSpan, ref buffer);
+            this.RawConsole.WriteInternal(ConsoleHelper.ShowCursorSpan);
         }
-        else if (cursorOperation == CursorOperation.Hide)
-        {
-            SimplePromptHelper.TryCopy(ConsoleHelper.HideCursorSpan, ref buffer);
-        }
-
-        this.RawConsole.WriteInternal(windowBuffer.Slice(0, windowBuffer.Length - buffer.Length));
-
-        this._cursorLeft = cursorLeft;
-        this._cursorTop = cursorTop;
     }
 
     internal bool TryGetActiveInstance([MaybeNullWhen(false)] out ReadLineInstance instance)
@@ -1140,18 +1106,38 @@ CompleteInstance:
 
     internal void WriteSpan(ReadOnlySpan<char> message, bool newLine, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
-        using (this.syncObject.EnterScope())
+        if (message.Length == 0 && !newLine)
         {
-            if (!this.TryGetActiveInstance(out var activeInstance))
-            {
-                this.WriteInternal(message, newLine, color);
+            return;
+        }
 
+        using (this.EnterOutputScope())
+        {
+            if (this.pendingHighSurrogate != default)
+            {// Join the surrogate pair whose first half ended the previous output.
+                var length = message.Length + 1;
+                var buffer = ArrayPool<char>.Shared.Rent(length);
+                buffer[0] = this.pendingHighSurrogate;
+                message.CopyTo(buffer.AsSpan(1));
+                this.pendingHighSurrogate = default;
+                this.WriteSpan(buffer.AsSpan(0, length), newLine, color);
+                ArrayPool<char>.Shared.Return(buffer);
                 return;
             }
 
-            if (message.Length == 0 &&
-                !newLine)
+            if (!newLine && char.IsHighSurrogate(message[^1]))
+            {// Text written one char at a time. An escape sequence or a newline would split the surrogate pair, so wait for the second half.
+                this.pendingHighSurrogate = message[^1];
+                message = message.Slice(0, message.Length - 1);
+                if (message.Length == 0)
+                {
+                    return;
+                }
+            }
+
+            if (!this.TryGetActiveInstance(out var activeInstance))
             {
+                this.WriteInternal(message, newLine, color);
                 return;
             }
 
@@ -1160,59 +1146,147 @@ CompleteInstance:
             // End the output line (unless the message already does) so that the prompt is redrawn below it.
             this.WriteInternal(message, newLine || message[^1] != '\n', color);
 
-            activeInstance.Redraw();
-            activeInstance.CurrentLocation.Restore(CursorOperation.Show);
+            this.RedrawActiveInstance();
         }
     }
 
     internal void ClearRow(int top)
     {
-        if (top < 0 || top >= this._windowHeight)
+        if (top >= 0 && top < this._windowHeight)
         {
-            return;
+            this.SetCursorPosition(0, top, CursorOperation.Hide);
+            this.RawConsole.WriteInternal(ConsoleHelper.EraseEntireLineSpan);
         }
-
-        Span<char> windowBuffer = stackalloc char[64];
-        var buffer = windowBuffer;
-
-        var moveCursor = this._cursorTop != top || this._cursorLeft != 0;
-        if (moveCursor)
-        {
-            SimplePromptHelper.TryCopy(ConsoleHelper.SaveCursorSpan, ref buffer);
-            SimplePromptHelper.TryCopySetCursor(ref buffer, 0, top);
-        }
-
-        // Erase entire line
-        SimplePromptHelper.TryCopy(ConsoleHelper.EraseEntireLineSpan, ref buffer);
-
-        if (moveCursor)
-        {// Restore cursor
-            SimplePromptHelper.TryCopy(ConsoleHelper.RestoreCursorSpan, ref buffer);
-        }
-
-        this.RawConsole.WriteInternal(windowBuffer.Slice(0, windowBuffer.Length - buffer.Length));
     }
 
-    private void AdjustWindow()
+    /// <summary>
+    /// Reads the window size on the next poll of the worker.
+    /// </summary>
+    internal void RequestWindowAdjustment()
+        => this.windowResized = true;
+
+    /// <summary>
+    /// Flushes the writer which receives rendered output. A writer set by the application may buffer the output.
+    /// </summary>
+    internal void FlushOutput()
     {
-        (var prevWindowWidth, var prevWindowHeight) = (this._windowWidth, this._windowHeight);
-        this.PrepareWindow();
-        if (prevWindowWidth != this._windowWidth ||
-            prevWindowHeight != this._windowHeight)
-        {// Window size changed
-         // The worker reads stdin itself, so it may query the terminal on Unix.
-            if (GetConsoleCursorPosition(true) is { } newCursor)
+        using (this.EnterOutputScope())
+        {
+            this.OutputWriter.Flush();
+        }
+    }
+
+    private static SimpleConsole CreateInstance()
+    {
+        var previousOut = Console.Out;
+        try
+        {// This must precede the capture of Console.Out, which is created with the encoding.
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+        }
+        catch
+        {
+        }
+
+        var consoleOut = Console.Out;
+        TextWriter? outputWriter = null;
+        if (!object.ReferenceEquals(consoleOut, previousOut))
+        {// The encoding replaces the standard writer, but not a writer set by the application. Write to the console directly instead:
+         // The buffer of the standard writer would split the updates, and its lock could cause a deadlock with direct writes on Unix.
+            outputWriter = new StreamWriter(Console.OpenStandardOutput(), consoleOut.Encoding, RawConsole.WriteBufferCapacity, leaveOpen: true) { AutoFlush = true };
+        }
+
+        var instance = new SimpleConsole(consoleOut, outputWriter);
+        instance.Initialize();
+        return instance;
+    }
+
+    /// <summary>
+    /// Enters the locks, and collects the output so that the terminal receives each update at once.
+    /// </summary>
+    /// <returns>The scope, which writes the output and exits the locks when it is disposed. Scopes can be nested.</returns>
+    private OutputScope EnterOutputScope()
+    {
+        // On Unix, writing to the console locks Console.Out. Console.WriteLine() locks it before this console, so keep the same order.
+        var consoleOut = OperatingSystem.IsWindows() ? null : Console.Out;
+        if (consoleOut is not null)
+        {
+            Monitor.Enter(consoleOut);
+        }
+
+        this.syncObject.Enter();
+        this.RawConsole.BeginWrite();
+        return new(this, consoleOut);
+    }
+
+    /// <summary>
+    /// Updates the window size, and arranges pending reads if it has changed. Called only by the worker.
+    /// </summary>
+    /// <param name="windowResized">
+    /// Whether the window is known to have been resized. It may have returned to the previous size, but the terminal may have moved the text.
+    /// </param>
+    /// <returns><see langword="false"/> if the window size cannot be read.</returns>
+    private bool AdjustWindow(bool windowResized)
+    {
+        if (this.WindowSizeReader() is not { } windowSize)
+        {
+            return false;
+        }
+
+        windowSize = LimitWindowSize(windowSize);
+        if (!windowResized && windowSize == (this._windowWidth, this._windowHeight))
+        {
+            return true;
+        }
+
+        // The worker reads stdin itself, so it may query the terminal on Unix.
+        // The query locks Console.Out there, so it must not be made within the lock of this console.
+        var writeCount = this.RawConsole.WriteCount;
+        var newCursor = this.CursorPositionReader(true);
+        using (this.EnterOutputScope())
+        {
+            if (writeCount != this.RawConsole.WriteCount && this.adjustWindowRetries < MaxAdjustWindowRetries)
+            {// Another thread has moved the cursor meanwhile.
+                this.adjustWindowRetries++;
+                this.windowResized = true;
+                return true;
+            }
+
+            this.adjustWindowRetries = 0;
+            var widthChanged = this._windowWidth != windowSize.Width;
+            (this._windowWidth, this._windowHeight) = windowSize;
+            var cursor = this.LimitCursorPosition(newCursor ?? (this._cursorLeft, this._cursorTop));
+            for (var i = 0; i < this.instanceList.Count - 1; i++)
+            {// These reads are drawn when they become active again.
+                this.instanceList[i].ArrangeRows();
+            }
+
+            if (this.TryGetActiveInstance(out var activeInstance))
             {
-                using (this.syncObject.EnterScope())
-                {
-                    if (this.TryGetActiveInstance(out var activeInstance))
-                    {
-                        this.simpleArrange.Arrange(activeInstance, newCursor, false);
-                    }
-                }
+                this.simpleArrange.Arrange(activeInstance, cursor, widthChanged);
+            }
+            else
+            {
+                (this._cursorLeft, this._cursorTop) = cursor;
             }
         }
+
+        return true;
     }
+
+    private static (int Width, int Height)? GetConsoleWindowSize()
+    {
+        try
+        {
+            return (Console.WindowWidth, Console.WindowHeight);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static (int Width, int Height) LimitWindowSize((int Width, int Height) windowSize)
+        => (Math.Max(windowSize.Width, MinimumWindowWidth), Math.Max(windowSize.Height, MinimumWindowHeight));
 
     /// <summary>
     /// Gets the console's cursor position relative to the window.
@@ -1238,7 +1312,7 @@ CompleteInstance:
                 // The screen buffer may be taller than the window (conhost), whereas cursor sequences address the window.
                 return (left, Math.Max(0, top - Console.WindowTop));
             }
-            else if (queryTerminal)
+            else if (queryTerminal && !Console.IsInputRedirected && !Console.IsOutputRedirected)
             {
                 return Console.GetCursorPosition();
             }
@@ -1259,9 +1333,14 @@ CompleteInstance:
     {
         try
         {
-            if (this.CursorPositionReader() is { } position)
+            if (this.CursorPositionReader(false) is { } position)
             {
-                cursor = (Math.Clamp(position.Left, 0, this._windowWidth - 1), Math.Clamp(position.Top, 0, this._windowHeight - 1));
+                cursor = this.LimitCursorPosition(position);
+                if (cursor != position)
+                {// The window has been resized.
+                    this.RequestWindowAdjustment();
+                }
+
                 return true;
             }
         }
@@ -1273,46 +1352,62 @@ CompleteInstance:
         return false;
     }
 
-    private void PrepareWindow()
-    {
-        var windowWidth = InitialWindowWidth;
-        var windowHeight = InitialWindowHeight;
-
-        try
-        {
-            windowWidth = Console.WindowWidth;
-            windowHeight = Console.WindowHeight;
-        }
-        catch
-        {
-        }
-
-        if (windowWidth < MinimumWindowWidth)
-        {
-            windowWidth = MinimumWindowWidth;
-        }
-
-        if (windowHeight < MinimumWindowHeight)
-        {
-            windowHeight = MinimumWindowHeight;
-        }
-
-        this._windowWidth = windowWidth;
-        this._windowHeight = windowHeight;
-    }
+    private (int Left, int Top) LimitCursorPosition((int Left, int Top) position)
+        => (Math.Clamp(position.Left, 0, this._windowWidth - 1), Math.Clamp(position.Top, 0, this._windowHeight - 1));
 
     private bool IsActiveInstance(ReadLineInstance instance)
         => this.instanceList.Count > 0 && this.instanceList[^1] == instance;
 
-    private void RemoveInstance(ReadLineInstance target)
+    /// <summary>
+    /// Removes a read and completes its task. If the read was active, the previous one is drawn below it.
+    /// </summary>
+    /// <param name="instance">The read.</param>
+    /// <param name="result">The result.</param>
+    /// <param name="exception">The exception which faults the task, or null to set the result.</param>
+    private void CompleteRead(ReadLineInstance instance, InputResult result, Exception? exception)
     {
-        var wasActive = this.IsActiveInstance(target);
-        this.instanceList.Remove(target);
+        using (this.EnterOutputScope())
+        {
+            var index = this.instanceList.IndexOf(instance);
+            if (index < 0)
+            {// Already completed.
+                return;
+            }
 
-        if (wasActive && this.TryGetActiveInstance(out var activeInstance))
-        {// The previous read becomes active again.
-            activeInstance.Redraw();
-            activeInstance.CurrentLocation.Restore(CursorOperation.None);
+            // If another read has started meanwhile, the lines are left as they are.
+            var wasActive = index == this.instanceList.Count - 1;
+            this.instanceList.RemoveAt(index);
+            var completion = instance.TaskCompletionSource;
+            try
+            {
+                if (wasActive)
+                {
+                    instance.CurrentLocation.MoveToEnd();
+                    this.WriteNewLine();
+                    this.RedrawActiveInstance();
+                }
+            }
+            finally
+            {// A failure to draw must not leave the task pending.
+                ReadLineInstance.Return(instance);
+                if (exception is null)
+                {
+                    completion.TrySetResult(result);
+                }
+                else
+                {
+                    completion.TrySetException(exception);
+                }
+            }
+        }
+    }
+
+    private void RedrawActiveInstance(bool includeHiddenRows = false)
+    {
+        if (this.TryGetActiveInstance(out var activeInstance))
+        {
+            activeInstance.Redraw(includeHiddenRows);
+            activeInstance.CurrentLocation.Restore(CursorOperation.Show);
         }
     }
 
@@ -1334,127 +1429,102 @@ CompleteInstance:
 
     private void WriteInternal(ReadOnlySpan<char> message, bool newLine, ConsoleColor color)
     {
-        if (message.Length == 0)
-        {
-            if (newLine)
-            {
-                this.AdvanceCursor(default, true);
-                this.RawConsole.WriteInternal(ConsoleHelper.EraseToEndOfLineAndNewLineSpan);
-            }
+        var colorSpan = message.Length == 0 ? default : this.GetColorEscapeCode(color);
+        this.RawConsole.WriteInternal(colorSpan);
 
-            return;
+        int i;
+        while ((i = message.IndexOf('\n')) >= 0)
+        {// text\n or text\r\n
+            this.WriteOutputLine(message.Slice(0, i > 0 && message[i - 1] == '\r' ? i - 1 : i), true);
+            message = message.Slice(i + 1);
         }
 
-        var windowBuffer = SimpleConsole.RentWindowBuffer(Math.Min(WindowBufferSize - 32, message.Length) + 32);
-        var span = windowBuffer.AsSpan();
-
-        var colorSpan = this.GetColorEscapeCode(color);
-        Append(colorSpan, ref span);
-        var endsWithNewLine = message[^1] == '\n';
-
-        while (message.Length > 0)
+        if (message.Length > 0 || newLine)
         {
-            var appendNewLine = false;
-            ReadOnlySpan<char> text;
-            var i = message.IndexOf('\n');
-            if (i > 0 && message[i - 1] == '\r')
-            {// text\r\n
-                text = message.Slice(0, i - 1);
-                message = message.Slice(i + 1);
-                appendNewLine = true;
-            }
-            else if (i >= 0)
-            {// text\n
-                text = message.Slice(0, i);
-                message = message.Slice(i + 1);
-                appendNewLine = true;
-            }
-            else
-            {// text
-                text = message;
-                message = default;
-                appendNewLine = newLine;
-            }
-
-            // Text
-            Append(text, ref span);
-            var atMargin = this.AdvanceCursor(text, appendNewLine);
-            if (atMargin && appendNewLine)
-            {// The text fills the row, so there is nothing to erase (erasing would also erase the last character).
-                Append(ConsoleHelper.NewLineSpan, ref span);
-            }
-            else
-            {
-                if (atMargin)
-                {// Complete the deferred wrap before erasing, so that the tracked cursor matches the terminal.
-                    Append(SimplePromptHelper.ForceNewLineCursor, ref span);
-                }
-
-                Append(appendNewLine ? ConsoleHelper.EraseToEndOfLineAndNewLineSpan : ConsoleHelper.EraseToEndOfLineSpan, ref span);
-            }
-        }
-
-        if (newLine && endsWithNewLine)
-        {
-            Append(ConsoleHelper.EraseToEndOfLineAndNewLineSpan, ref span);
-            this.AdvanceCursor(default, true);
+            this.WriteOutputLine(message, newLine);
         }
 
         if (colorSpan.Length > 0)
         {
-            Append(ConsoleHelper.ResetAttributesSpan, ref span);
-        }
-
-        this.RawConsole.WriteInternal(windowBuffer.AsSpan(0, windowBuffer.Length - span.Length));
-        SimpleConsole.ReturnWindowBuffer(windowBuffer);
-
-        void Append(ReadOnlySpan<char> source, ref Span<char> destination)
-        {
-            if (SimplePromptHelper.TryCopy(source, ref destination))
-            {
-                return;
-            }
-
-            // The source does not fit in the remaining buffer, so write it in chunks.
-            while (source.Length > 0)
-            {
-                var length = Math.Min(source.Length, destination.Length);
-                if (length > 0 && length < source.Length && char.IsHighSurrogate(source[length - 1]))
-                {// Do not split a surrogate pair.
-                    length--;
-                }
-
-                if (length == 0)
-                {// Flush the buffer.
-                    this.RawConsole.WriteInternal(windowBuffer.AsSpan(0, windowBuffer.Length - destination.Length));
-                    destination = windowBuffer.AsSpan();
-                    continue;
-                }
-
-                source.Slice(0, length).CopyTo(destination);
-                destination = destination.Slice(length);
-                source = source.Slice(length);
-            }
+            this.RawConsole.WriteInternal(ConsoleHelper.ResetAttributesSpan);
         }
     }
 
-    private void Initialize()
+    /// <summary>
+    /// Writes text at the cursor, and erases what its last row displayed before, but none of the text itself.
+    /// </summary>
+    /// <param name="text">The text, which may contain escape sequences and control characters but no line feeds.</param>
+    /// <param name="newLine">Whether to write a newline after the text.</param>
+    private void WriteOutputLine(ReadOnlySpan<char> text, bool newLine)
+    {
+        var isReading = this.instanceList.Count > 0; // The text is written over the prompt and input, which are redrawn below it.
+        var start = text.IndexOfAnyExcept('\r');
+        var body = start < 0 ? default : text.Slice(start);
+
+        // Without visible characters, the cursor may still be at the beginning of the previous output, such as "50%\r".
+        var erase = isReading || SimplePromptHelper.HasVisibleCharacters(body);
+        if (erase && body.ContainsAny('\r', '\b', '\t'))
+        {// The cursor returns to the text or skips columns, so erase before the text.
+            erase = false;
+            this.RawConsole.WriteInternal(text.Slice(0, start));
+            this.RawConsole.WriteInternal(isReading ? SimplePromptHelper.EraseToEndOfScreen : ConsoleHelper.EraseToEndOfLineSpan);
+            this.RawConsole.WriteInternal(body);
+        }
+        else
+        {
+            this.RawConsole.WriteInternal(text);
+        }
+
+        if (this.AdvanceCursor(text, newLine))
+        {// The text fills the row. Erasing in this state would also erase its last character, so complete the deferred wrap instead.
+            this.RawConsole.WriteInternal(newLine ? ConsoleHelper.NewLineSpan : SimplePromptHelper.ForceNewLineCursor);
+            return;
+        }
+
+        if (erase)
+        {
+            this.RawConsole.WriteInternal(ConsoleHelper.EraseToEndOfLineSpan);
+        }
+
+        if (newLine)
+        {
+            this.RawConsole.WriteInternal(ConsoleHelper.NewLineSpan);
+        }
+    }
+
+    /// <summary>
+    /// Takes over the standard streams and starts the worker.
+    /// </summary>
+    internal void Initialize()
     {
         try
         {
             Console.SetOut(this.simpleTextWriter);
             Console.SetIn(this.simpleTextReader);
+            if (OperatingSystem.IsWindows())
+            {
+                Interop.Kernel32.EnableVirtualTerminalProcessing();
+            }
+            else
+            {// Rearrange on the next poll of the worker. Querying the cursor here would race with the worker,
+             // which reads the terminal's reply from stdin as key input.
+                this.posixSignalRegistration = PosixSignalRegistration.Create(PosixSignal.SIGWINCH, _ => this.RequestWindowAdjustment());
+            }
         }
         catch
         {
         }
 
-        if (GetConsoleCursorPosition(true) is { } cursor)
+        if (this.WindowSizeReader() is { } windowSize)
         {
-            (this._cursorLeft, this._cursorTop) = cursor;
+            (this._windowWidth, this._windowHeight) = LimitWindowSize(windowSize);
         }
 
-        this.PrepareWindow();
+        if (this.CursorPositionReader(true) is { } cursor)
+        {
+            (this._cursorLeft, this._cursorTop) = this.LimitCursorPosition(cursor);
+        }
+
         this.worker.Start(); // After the cursor query, whose reply the worker would otherwise read as key input.
     }
 
@@ -1469,7 +1539,7 @@ CompleteInstance:
         if (this.BufferKeyInputWhileIdle ||
             this.IsReadLineInProgress)
         {
-            if (this.inputKeyQueue.Count < WindowBufferSize || this.IsReadLineInProgress)
+            if (this.inputKeyQueue.Count < MaxQueuedKeys || this.IsReadLineInProgress)
             {
                 this.inputKeyQueue.Enqueue(keyInfo);
             }
@@ -1491,5 +1561,18 @@ CompleteInstance:
         }
 
         return keyInfo.Key is ConsoleKey.Enter or ConsoleKey.Backspace or ConsoleKey.Escape or ConsoleKey.Tab;
+    }
+
+    private readonly ref struct OutputScope(SimpleConsole simpleConsole, TextWriter? consoleOut)
+    {
+        public void Dispose()
+        {
+            simpleConsole.RawConsole.EndWrite();
+            simpleConsole.syncObject.Exit();
+            if (consoleOut is not null)
+            {
+                Monitor.Exit(consoleOut);
+            }
+        }
     }
 }

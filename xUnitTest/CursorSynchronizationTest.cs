@@ -16,9 +16,9 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task ReadAfterPartialExternalOutputStartsOnANewLine()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         terminal.Feed("abc"); // A child process wrote a line without a newline.
-        fixture.Console.CursorPositionReader = () => terminal.Cursor;
+        fixture.Console.CursorPositionReader = _ => terminal.Cursor;
         try
         {
             var task = fixture.ReadLineAsync(new() { Prompt = "repro> ", KeyInputHook = fixture.SettleHook });
@@ -55,7 +55,7 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
         Assert.Equal((0, 0), terminal.Cursor);
 
         terminal.Feed("one\r\ntwo\r\nthree\r\n"); // The tracked cursor stays on the first row, above the bottom of the window.
-        fixture.Console.CursorPositionReader = () => terminal.Cursor;
+        fixture.Console.CursorPositionReader = _ => terminal.Cursor;
         try
         {
             var task = fixture.ReadLineAsync(new() { Prompt = "repro> ", KeyInputHook = fixture.SettleHook });
@@ -86,9 +86,9 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task SynchronizingLetsTheHostEndAPartialLine()
     {
-        var terminal = await this.StartAtLineStart();
+        var terminal = await fixture.StartAtLineStart();
         terminal.Feed("[Y,N]?");
-        fixture.Console.CursorPositionReader = () => terminal.Cursor;
+        fixture.Console.CursorPositionReader = _ => terminal.Cursor;
         try
         {
             Assert.True(fixture.Console.SynchronizeCursorPosition());
@@ -115,8 +115,8 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
     [Fact]
     public async Task SynchronizingRedrawsAPendingReadBelowExternalOutput()
     {
-        var terminal = await this.StartAtLineStart();
-        fixture.Console.CursorPositionReader = () => terminal.Cursor;
+        var terminal = await fixture.StartAtLineStart();
+        fixture.Console.CursorPositionReader = _ => terminal.Cursor;
         try
         {
             var task = fixture.ReadLineAsync(new() { Prompt = "> ", KeyInputHook = fixture.SettleHook });
@@ -162,7 +162,7 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
         try
         {
             Assert.False(fixture.Console.SynchronizeCursorPosition());
-            fixture.Console.CursorPositionReader = static () => throw new IOException();
+            fixture.Console.CursorPositionReader = static _ => throw new IOException();
             Assert.False(fixture.Console.SynchronizeCursorPosition());
             Assert.Equal(cursor, SimpleConsole.GetCursorPosition());
 
@@ -185,13 +185,13 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
     public async Task ReportedPositionIsLimitedToTheWindow()
     {
         await fixture.WaitForIdle();
-        fixture.Console.CursorPositionReader = static () => (int.MaxValue, -5);
+        fixture.Console.CursorPositionReader = static _ => (int.MaxValue, -5);
         try
         {
             Assert.True(fixture.Console.SynchronizeCursorPosition());
             Assert.Equal((SimpleConsole.WindowWidth - 1, 0), SimpleConsole.GetCursorPosition());
 
-            fixture.Console.CursorPositionReader = static () => (-1, int.MaxValue);
+            fixture.Console.CursorPositionReader = static _ => (-1, int.MaxValue);
             Assert.True(fixture.Console.SynchronizeCursorPosition());
             Assert.Equal((0, SimpleConsole.WindowHeight - 1), SimpleConsole.GetCursorPosition());
         }
@@ -200,17 +200,5 @@ public class CursorSynchronizationTest(SimpleConsoleFixture fixture)
             fixture.Console.CursorPositionReader = SimpleConsoleFixture.NoCursorPosition;
             fixture.ClearOutput();
         }
-    }
-
-    private async Task<VirtualTerminal> StartAtLineStart()
-    {
-        await fixture.WaitForIdle();
-        if (SimpleConsole.CursorLeft > 0)
-        {
-            fixture.Console.WriteLine();
-        }
-
-        fixture.ClearOutput();
-        return fixture.CreateTerminal();
     }
 }

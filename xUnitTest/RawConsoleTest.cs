@@ -265,6 +265,8 @@ public class RawConsoleTest(SimpleConsoleFixture fixture)
     [InlineData("\e[99~")]
     [InlineData("\e[1;9A")]
     [InlineData("\e[1;5?")]
+    [InlineData("\e[1;5G")]
+    [InlineData("\e[9;5~")]
     [InlineData("\e[1;")]
     [InlineData("\e[0~")]
     [InlineData("\eO?")]
@@ -275,10 +277,139 @@ public class RawConsoleTest(SimpleConsoleFixture fixture)
         Assert.Equal(input, new string(keys.Take(keys.Count - 1).Select(key => key.KeyChar).ToArray()));
     }
 
+    [Theory]
+    [InlineData("=", '=', default(ConsoleKey), ConsoleModifiers.None)]
+    [InlineData("\0", '\0', ConsoleKey.D2, ConsoleModifiers.Control)]
+    [InlineData("\u001C", '\0', ConsoleKey.D4, ConsoleModifiers.Control)]
+    [InlineData("\u001F", '\0', ConsoleKey.D7, ConsoleModifiers.Control)]
+    [InlineData("\e\u0001", '\0', ConsoleKey.A, ConsoleModifiers.Control | ConsoleModifiers.Alt)]
+    [InlineData("\e日", '日', default(ConsoleKey), ConsoleModifiers.None)]
+    public void OtherCharacters(string input, char character, ConsoleKey key, ConsoleModifiers modifiers)
+        => Assert.Equal(new ConsoleKeyInfo(character, key, modifiers.HasFlag(ConsoleModifiers.Shift), modifiers.HasFlag(ConsoleModifiers.Alt), modifiers.HasFlag(ConsoleModifiers.Control)), Assert.Single(this.Decode(input)));
+
+    [Fact]
+    public void EscapeKeyFollowedByAltAndCharacter()
+    {
+        var keys = this.Decode("\e\eab");
+        Assert.Equal([ConsoleKey.Escape, ConsoleKey.A, ConsoleKey.B], keys.Select(static x => x.Key));
+        Assert.Equal([ConsoleModifiers.None, ConsoleModifiers.Alt, ConsoleModifiers.None], keys.Select(static x => x.Modifiers));
+    }
+
+    [Fact]
+    public void NumberedFunctionKeys()
+    {
+        (int Number, ConsoleKey Key)[] keys =
+        [
+            (7, ConsoleKey.Home), (8, ConsoleKey.End), (12, ConsoleKey.F2), (13, ConsoleKey.F3), (14, ConsoleKey.F4), (17, ConsoleKey.F6),
+            (18, ConsoleKey.F7), (19, ConsoleKey.F8), (20, ConsoleKey.F9), (21, ConsoleKey.F10), (23, ConsoleKey.F11),
+        ];
+        foreach (var (number, key) in keys)
+        {
+            Assert.Equal(key, Assert.Single(this.Decode($"\e[{number}~")).Key);
+        }
+    }
+
+    [Theory]
+    [InlineData("", "\eO", "ABCDHFwPQRSTUVWXYZ", "UpArrow,DownArrow,RightArrow,LeftArrow,Home,End,End,F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11", ConsoleModifiers.None)]
+    [InlineData("", "\eO", "xrvtqnpsy", "UpArrow,DownArrow,RightArrow,LeftArrow,End,Delete,Insert,PageDown,PageUp", ConsoleModifiers.None)]
+    [InlineData("", "\eO", "abcd", "UpArrow,DownArrow,RightArrow,LeftArrow", ConsoleModifiers.Shift)]
+    [InlineData("", "\eO", "Eu[", "NoName,NoName,F12", ConsoleModifiers.None)]
+    [InlineData("rxvt", "\eO", "w", "Home", ConsoleModifiers.None)]
+    [InlineData("rxvt", "\e[", "abcd", "UpArrow,DownArrow,RightArrow,LeftArrow", ConsoleModifiers.Shift)]
+    [InlineData("rxvt", "\e[", "ABCDHF", "UpArrow,DownArrow,RightArrow,LeftArrow,Home,End", ConsoleModifiers.None)]
+    [InlineData("", "\e[", "ABCDFGHI", "UpArrow,DownArrow,RightArrow,LeftArrow,End,PageDown,Home,PageUp", ConsoleModifiers.None)] // SCO
+    [InlineData("", "\e[", "MNOPQRSTUVWX", "F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12", ConsoleModifiers.None)]
+    [InlineData("", "\e[", "YZabcdefghij", "F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12", ConsoleModifiers.Shift)]
+    [InlineData("", "\e[", "klmnopqrstuv", "F1,F2,F3,F4,F5,F6,F7,F8,F9,F10,F11,F12", ConsoleModifiers.Control)]
+    [InlineData("", "\e[", "wxyz@[<\\]^_`{", "F1,F2,F3,F4,F5,F6,F7,F7,F8,F9,F10,F11,F12", ConsoleModifiers.Control | ConsoleModifiers.Shift)]
+    public void KeysOfTerminalFamilies(string term, string prefix, string characters, string keys, ConsoleModifiers modifiers)
+    {
+        using var environment = new TerminalEnvironment(term, []);
+        var expected = keys.Split(',').Select(Enum.Parse<ConsoleKey>).ToArray();
+        Assert.Equal(expected.Length, characters.Length);
+        for (var i = 0; i < characters.Length; i++)
+        {
+            var key = Assert.Single(this.Decode(prefix + characters[i]));
+            Assert.True((expected[i], modifiers) == (key.Key, key.Modifiers), $"'{characters[i]}': {key.Modifiers}+{key.Key}");
+        }
+    }
+
+    [Theory]
+    [InlineData("\e[Z")] // Shift+F2 without the database
+    [InlineData("\e[[A")] // F1
+    [InlineData("\e[11~")] // F1
+    public void TerminalDatabaseTakesPrecedence(string sequence)
+    {
+        using var environment = new TerminalEnvironment("test", [(TermInfo.WellKnownStrings.KeyDelete, sequence)]);
+        var keys = this.Decode(sequence + "x");
+        Assert.Equal((ConsoleKey.Delete, ConsoleModifiers.None), (keys[0].Key, keys[0].Modifiers));
+        Assert.Equal('x', Assert.Single(keys.Skip(1)).KeyChar);
+    }
+
+    [Fact]
+    public void TerminalDatabaseIsFoundInTheHomeDirectory()
+    {
+        using var environment = new TerminalEnvironment("test", [(TermInfo.WellKnownStrings.KeyUp, "\e[M")]);
+        Assert.Equal("\e[M", TermInfo.DatabaseFactory.ReadActiveDatabase()?.GetString(TermInfo.WellKnownStrings.KeyUp));
+
+        environment.MoveToHome();
+        Assert.Equal("\e[M", TermInfo.DatabaseFactory.ReadActiveDatabase()?.GetString(TermInfo.WellKnownStrings.KeyUp));
+
+        Environment.SetEnvironmentVariable("TERM", "simpleprompt-missing");
+        Assert.Null(TermInfo.DatabaseFactory.ReadActiveDatabase());
+        Environment.SetEnvironmentVariable("TERM", null);
+        Assert.Null(TermInfo.DatabaseFactory.ReadActiveDatabase());
+    }
+
     private List<ConsoleKeyInfo> Decode(string input)
     {
         // A dedicated instance is used so that the worker thread never competes for the buffer.
         var rawConsole = new RawConsole(fixture.Console);
         return rawConsole.DecodeKeys(input);
+    }
+
+    /// <summary>
+    /// Provides a terminal database to the consoles created by the tests, which run sequentially, and restores the environment.
+    /// </summary>
+    private sealed class TerminalEnvironment : IDisposable
+    {
+        private static readonly string[] Names = ["TERM", "TERMINFO", "HOME"];
+
+        private readonly string?[] values = Names.Select(Environment.GetEnvironmentVariable).ToArray();
+        private readonly string directory = Path.Combine(Path.GetTempPath(), "SimplePrompt-" + Guid.NewGuid().ToString("N"));
+
+        public TerminalEnvironment(string term, (TermInfo.WellKnownStrings Key, string Value)[] strings)
+        {
+            Environment.SetEnvironmentVariable("TERM", term);
+            if (term.Length > 0)
+            {
+                var subdirectory = Path.Combine(this.directory, term[..1]);
+                Directory.CreateDirectory(subdirectory);
+                File.WriteAllBytes(Path.Combine(subdirectory, term), TermInfoTest.BuildTerminfo(strings));
+                Environment.SetEnvironmentVariable("TERMINFO", this.directory);
+            }
+        }
+
+        public void MoveToHome()
+        {
+            var home = Path.Combine(this.directory, "home");
+            Directory.CreateDirectory(Path.Combine(home, ".terminfo"));
+            Directory.Move(Path.Combine(this.directory, "t"), Path.Combine(home, ".terminfo", "t"));
+            Environment.SetEnvironmentVariable("TERMINFO", null);
+            Environment.SetEnvironmentVariable("HOME", home);
+        }
+
+        public void Dispose()
+        {
+            for (var i = 0; i < Names.Length; i++)
+            {
+                Environment.SetEnvironmentVariable(Names[i], this.values[i]);
+            }
+
+            if (Directory.Exists(this.directory))
+            {
+                Directory.Delete(this.directory, true);
+            }
+        }
     }
 }

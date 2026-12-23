@@ -17,6 +17,7 @@ internal sealed class RawConsole
     public bool UseStdin { get; private set; }
 
     internal const int EscapeSequenceTimeoutMilliseconds = 100;
+    internal const int WriteBufferCapacity = 4096;
 
     private const int BufferCapacity = 1024;
     private const int MinimalSequenceLength = 3;
@@ -33,6 +34,7 @@ internal sealed class RawConsole
     private readonly Lock bufferLock = new();
     private readonly byte[] bytes = new byte[BufferCapacity];
     private readonly char[] chars = new char[BufferCapacity];
+    private readonly char[] writeBuffer = new char[WriteBufferCapacity];
     private int bytesLength;
     private int charsStartIndex;
     private int charsEndIndex;
@@ -40,6 +42,15 @@ internal sealed class RawConsole
 
     private byte posixDisableValue;
     private byte veraseCharacter;
+
+    private int writeLength;
+    private int writeDepth;
+    private volatile int writeCount;
+
+    /// <summary>
+    /// Gets the number of writes to the terminal so far, which wraps around.
+    /// </summary>
+    public int WriteCount => this.writeCount;
 
     public Span<char> CharsSpan => this.chars.AsSpan(this.charsStartIndex, this.charsEndIndex - this.charsStartIndex);
 
@@ -125,16 +136,93 @@ internal sealed class RawConsole
         }
     }
 
+    /// <summary>
+    /// Collects the output until the matching <see cref="EndWrite"/>, so that the terminal receives it at once.
+    /// </summary>
+    /// <remarks>Output is serialized by the lock of <see cref="SimpleConsole"/>. Calls can be nested.</remarks>
+    public void BeginWrite()
+        => this.writeDepth++;
+
+    /// <summary>
+    /// Writes the output collected since <see cref="BeginWrite"/> when the outermost call ends.
+    /// </summary>
+    public void EndWrite()
+    {
+        if (--this.writeDepth == 0)
+        {
+            this.Flush();
+        }
+    }
+
     public void WriteInternal(ReadOnlySpan<char> data)
     {
-        try
+        if (data.Length > this.writeBuffer.Length - this.writeLength)
         {
-            // Preserve stdout redirection and Console.SetOut() on every platform.
-            // The writer also handles encoding and partial native writes.
-            this.simpleConsole.UnderlyingTextWriter.Write(data);
+            this.Flush();
+            if (data.Length > this.writeBuffer.Length)
+            {// Large data is written directly.
+                this.WriteToOutput(data);
+                return;
+            }
         }
-        catch
+
+        data.CopyTo(this.writeBuffer.AsSpan(this.writeLength));
+        this.writeLength += data.Length;
+        if (this.writeDepth == 0)
         {
+            this.Flush();
+        }
+    }
+
+    /// <summary>
+    /// Writes the character the specified number of times.
+    /// </summary>
+    /// <param name="character">The character.</param>
+    /// <param name="count">The number of characters. Nothing is written if it is not positive.</param>
+    public void WriteRepeated(char character, int count)
+    {
+        while (count > 0)
+        {
+            if (this.writeLength == this.writeBuffer.Length)
+            {
+                this.Flush();
+            }
+
+            var span = this.writeBuffer.AsSpan(this.writeLength, Math.Min(count, this.writeBuffer.Length - this.writeLength));
+            span.Fill(character);
+            this.writeLength += span.Length;
+            count -= span.Length;
+        }
+
+        if (this.writeDepth == 0)
+        {
+            this.Flush();
+        }
+    }
+
+    /// <summary>
+    /// Writes the sequence which moves the terminal cursor. The tracked position is not changed.
+    /// </summary>
+    /// <param name="left">The zero-based column.</param>
+    /// <param name="top">The zero-based row within the window.</param>
+    public void WriteCursorPosition(int left, int top)
+    {
+        Span<char> buffer = stackalloc char[32];
+        var remaining = buffer;
+        SimplePromptHelper.TryCopySetCursor(ref remaining, left, top);
+        this.WriteInternal(buffer.Slice(0, buffer.Length - remaining.Length));
+    }
+
+    /// <summary>
+    /// Writes the output collected so far.
+    /// </summary>
+    public void Flush()
+    {
+        if (this.writeLength > 0)
+        {
+            var length = this.writeLength;
+            this.writeLength = 0;
+            this.WriteToOutput(this.writeBuffer.AsSpan(0, length));
         }
     }
 
@@ -683,6 +771,20 @@ internal sealed class RawConsole
 
         static ConsoleKeyInfo Create(char keyChar, ConsoleKey key, ConsoleModifiers modifiers)
             => new(keyChar, key, (modifiers & ConsoleModifiers.Shift) != 0, (modifiers & ConsoleModifiers.Alt) != 0, (modifiers & ConsoleModifiers.Control) != 0);
+    }
+
+    private void WriteToOutput(ReadOnlySpan<char> data)
+    {
+        this.writeCount++;
+        try
+        {
+            // Preserve stdout redirection and Console.SetOut() on every platform.
+            // The writer also handles encoding and partial native writes.
+            this.simpleConsole.OutputWriter.Write(data);
+        }
+        catch
+        {
+        }
     }
 
     private void InitializeStdin()

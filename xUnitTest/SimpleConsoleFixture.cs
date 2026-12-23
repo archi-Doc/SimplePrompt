@@ -39,7 +39,12 @@ public sealed class SimpleConsoleFixture
     /// <summary>
     /// A cursor position reader which reports no position, so that the tracked cursor follows only the recorded output.
     /// </summary>
-    public static readonly Func<(int Left, int Top)?> NoCursorPosition = static () => null;
+    public static readonly Func<bool, (int Left, int Top)?> NoCursorPosition = static _ => null;
+
+    /// <summary>
+    /// The window size of the tests, regardless of the console they run in.
+    /// </summary>
+    public static readonly (int Width, int Height) DefaultWindowSize = (120, 30);
 
     /// <summary>
     /// The key which <see cref="SettleHook"/> consumes to signal <see cref="Settle"/>.
@@ -48,12 +53,15 @@ public sealed class SimpleConsoleFixture
 
     private readonly List<CancellationTokenSource> cancellationTokenSources = new();
     private TaskCompletionSource? settleSource;
+    private volatile Tuple<int, int> windowSize = new(DefaultWindowSize.Width, DefaultWindowSize.Height);
 
     public SimpleConsoleFixture()
     {
         System.Console.SetOut(this.Sink); // The instance captures Console.Out when it is created.
         this.Console = SimpleConsole.Instance;
         this.Console.CursorPositionReader = NoCursorPosition; // The output goes to the sink, not to the console the tests run in.
+        this.Console.WindowSizeReader = () => (this.windowSize.Item1, this.windowSize.Item2);
+        this.ResizeWindow(DefaultWindowSize.Width, DefaultWindowSize.Height).Wait();
         this.ConsoleOut = System.Console.Out; // SimpleTextWriter
         this.ConsoleIn = System.Console.In; // SimpleTextReader
         this.SettleHook = this.ProcessSettleKey;
@@ -175,6 +183,30 @@ public sealed class SimpleConsoleFixture
         => this.Console.EnqueueKey(new ConsoleKeyInfo(keyChar, key, false, false, control));
 
     /// <summary>
+    /// Changes the window size and waits until the worker has arranged the pending reads.
+    /// </summary>
+    /// <param name="width">The window width.</param>
+    /// <param name="height">The window height.</param>
+    /// <returns>A task.</returns>
+    public async Task ResizeWindow(int width, int height)
+    {
+        this.windowSize = new(width, height);
+        this.Console.RequestWindowAdjustment();
+        var start = Environment.TickCount64;
+        while (SimpleConsole.WindowWidth != width || SimpleConsole.WindowHeight != height)
+        {
+            if (Environment.TickCount64 - start > (long)Timeout.TotalMilliseconds)
+            {
+                throw new TimeoutException($"The window size has not changed to {width}x{height}. {this.GetEnvironmentInfo()}");
+            }
+
+            await Task.Delay(1);
+        }
+
+        _ = this.Console.IsReadLineInProgress; // The size changes within the lock, so this waits until the reads are drawn.
+    }
+
+    /// <summary>
     /// Clears the recorded console output.
     /// </summary>
     public void ClearOutput()
@@ -251,6 +283,22 @@ public sealed class SimpleConsoleFixture
         => new(SimpleConsole.WindowWidth, SimpleConsole.WindowHeight, SimpleConsole.GetCursorPosition());
 
     /// <summary>
+    /// Waits for idle, moves the cursor to the start of a line, and creates a terminal from there.
+    /// </summary>
+    /// <returns>The terminal.</returns>
+    internal async Task<VirtualTerminal> StartAtLineStart()
+    {
+        await this.WaitForIdle();
+        if (SimpleConsole.CursorLeft > 0)
+        {
+            this.Console.WriteLine();
+        }
+
+        this.ClearOutput();
+        return this.CreateTerminal();
+    }
+
+    /// <summary>
     /// Feeds the recorded output to the terminal and checks that the tracked cursor matches the terminal cursor.
     /// </summary>
     /// <param name="terminal">The terminal.</param>
@@ -259,6 +307,17 @@ public sealed class SimpleConsoleFixture
         terminal.Feed(this.TakeOutput());
         Assert.False(terminal.PendingWrap, "The cursor was left in the deferred wrap state.");
         Assert.Equal(terminal.Cursor, SimpleConsole.GetCursorPosition());
+    }
+
+    /// <summary>
+    /// Feeds the recorded output to the terminal, and checks the cursor and what the active read displays.
+    /// </summary>
+    /// <param name="terminal">The terminal.</param>
+    /// <param name="message">The message describing the state.</param>
+    internal void AssertScreen(VirtualTerminal terminal, string message)
+    {
+        this.AssertCursor(terminal);
+        terminal.AssertActiveRead(this.Console, message);
     }
 
     private KeyInputHookResult ProcessSettleKey(ref ConsoleKeyInfo keyInfo)

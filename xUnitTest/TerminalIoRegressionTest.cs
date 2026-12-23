@@ -163,12 +163,14 @@ public class TerminalIoRegressionTest(SimpleConsoleFixture fixture)
             location.LineIndex = -1;
             Assert.False(location.TryGetLine(out _));
             Assert.False(location.TryGetLineAndRow(out _, out _));
-            location.LocationToCursor();
+            location.MoveHorizontal(true);
+            Assert.Equal(-1, location.LineIndex);
+            location.Restore(CursorOperation.None);
             Assert.Equal(0, location.LineIndex);
 
             location.RowIndex = -1;
             Assert.False(location.TryGetLineAndRow(out _, out _));
-            location.LocationToCursor();
+            location.Restore(CursorOperation.None);
             Assert.Equal(0, location.RowIndex);
         }
         finally

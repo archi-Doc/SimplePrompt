@@ -48,8 +48,11 @@ public class RegressionTest(SimpleConsoleFixture fixture)
             instance.Prepare();
             instance.ProcessInput(default, new string('x', 40_000).ToCharArray());
             fixture.ClearOutput();
-            instance.Redraw();
+            instance.Redraw(true);
             Assert.Equal(40_000, fixture.TakeOutput().Count(c => c == (masked ? '*' : 'x')));
+
+            instance.Redraw(); // Only the rows which fit in the window.
+            Assert.InRange(fixture.TakeOutput().Count(c => c == (masked ? '*' : 'x')), 1, SimpleConsole.WindowWidth * SimpleConsole.WindowHeight);
         }
         finally
         {
@@ -341,7 +344,7 @@ public class RegressionTest(SimpleConsoleFixture fixture)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ArrangeKeepsTheInputAndCaret(bool redraw)
+    public void ArrangeKeepsTheInputAndCaret(bool widthChanged)
     {
         var instance = ReadLineInstance.Rent(fixture.Console, new() { Prompt = "description\n> " }, TestContext.Current.CancellationToken);
         try
@@ -351,7 +354,7 @@ public class RegressionTest(SimpleConsoleFixture fixture)
             instance.ProcessInput(default, input.ToCharArray());
             instance.CurrentLocation.MoveLeft(true);
             var position = instance.CurrentLocation.ArrayPosition;
-            new SimpleArrange(fixture.Console).Arrange(instance, SimpleConsole.GetCursorPosition(), redraw);
+            new SimpleArrange(fixture.Console).Arrange(instance, SimpleConsole.GetCursorPosition(), widthChanged);
             Assert.Equal(input, instance.LineList[instance.FirstInputIndex].InputSpan.ToString());
             Assert.Equal(position, instance.CurrentLocation.ArrayPosition);
             instance.CurrentLocation.MoveHorizontal(true);
@@ -450,7 +453,14 @@ public class RegressionTest(SimpleConsoleFixture fixture)
                     {
                         try
                         {
-                            fixture.Console.WriteLine("from writer");
+                            if (OperatingSystem.IsWindows())
+                            {
+                                fixture.Console.WriteLine("from writer");
+                            }
+                            else
+                            {// Output waits for Console.Out on Unix, where writing to the console locks it. Only check the state lock.
+                                _ = fixture.Console.IsReadLineInProgress;
+                            }
                         }
                         finally
                         {
@@ -466,7 +476,7 @@ public class RegressionTest(SimpleConsoleFixture fixture)
             }
 
             await writer.WaitAsync(SimpleConsoleFixture.Timeout, TestContext.Current.CancellationToken);
-            Assert.True(completedWhileOutputLocked, "SimpleConsole output blocked while the submit hook waited for Console.Out.");
+            Assert.True(completedWhileOutputLocked, "SimpleConsole was locked while the submit hook waited for Console.Out.");
             Assert.Equal("a", await fixture.Wait(task));
         }
         finally

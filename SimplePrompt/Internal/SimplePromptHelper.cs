@@ -1,5 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
+using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Arc.Unit;
@@ -11,30 +12,73 @@ namespace SimplePrompt.Internal;
 /// </summary>
 internal static class SimplePromptHelper
 {
+    /// <summary>
+    /// U+FE0F, which displays the preceding character as an emoji.
+    /// </summary>
+    public const char EmojiVariationSelector = '\uFE0F';
+
+    /// <summary>
+    /// The distance between tab stops.
+    /// </summary>
+    public const int TabWidth = 8;
+
     public static readonly ConsoleKeyInfo EnterKeyInfo = new(default, ConsoleKey.Enter, false, false, false);
+
+    /// <summary>
+    /// The control characters (C0, DEL and C1), which are not displayed but can move the terminal cursor.
+    /// </summary>
+    public static readonly SearchValues<char> ControlCharacters = CreateControlCharacters();
+
+    /// <summary>
+    /// The printable ASCII characters, which occupy one column each.
+    /// </summary>
+    public static readonly SearchValues<char> PrintableAsciiCharacters = SearchValues.Create(
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
 
     /// <summary>
     /// The maximum formatted length of two signed 32-bit coordinates, a separator, and a terminator.
     /// </summary>
     private const int MaxSetCursorPositionLength = 24;
 
-    public static ReadOnlySpan<char> ForceNewLineCursor => " \e[1D";
+    /// <summary>
+    /// Gets the sequence which completes the deferred wrap at the right margin, and leaves the cursor on the next row, which is erased.
+    /// </summary>
+    public static ReadOnlySpan<char> ForceNewLineCursor => " \e[1D\e[K";
+
+    /// <summary>
+    /// Gets the sequence which erases the screen from the cursor to its end.
+    /// </summary>
+    public static ReadOnlySpan<char> EraseToEndOfScreen => "\e[J";
+
+    /// <summary>
+    /// Gets the first and last code points of the characters which occupy two columns, in ascending order:
+    /// East Asian wide and full width characters and the symbols displayed as emoji by default (UAX #11 and UTS #51).
+    /// Unassigned code points between them are included to merge ranges.
+    /// </summary>
+    private static ReadOnlySpan<int> WideRanges =>
+    [
+        0x1100, 0x115F, // Hangul initial consonants
+        0x231A, 0x231B, 0x2329, 0x232A, 0x23E9, 0x23EC, 0x23F0, 0x23F0, 0x23F3, 0x23F3, 0x25FD, 0x25FE, 0x2614, 0x2615, // Emoji
+        0x2648, 0x2653, 0x267F, 0x267F, 0x2693, 0x2693, 0x26A1, 0x26A1, 0x26AA, 0x26AB, 0x26BD, 0x26BE, 0x26C4, 0x26C5,
+        0x26CE, 0x26CE, 0x26D4, 0x26D4, 0x26EA, 0x26EA, 0x26F2, 0x26F3, 0x26F5, 0x26F5, 0x26FA, 0x26FA, 0x26FD, 0x26FD,
+        0x2705, 0x2705, 0x270A, 0x270B, 0x2728, 0x2728, 0x274C, 0x274C, 0x274E, 0x274E, 0x2753, 0x2755, 0x2757, 0x2757,
+        0x2795, 0x2797, 0x27B0, 0x27B0, 0x27BF, 0x27BF, 0x2B1B, 0x2B1C, 0x2B50, 0x2B50, 0x2B55, 0x2B55,
+        0x2E80, 0x303E, 0x3041, 0x3247, 0x3250, 0xA4C6, // CJK, kana, Bopomofo, Hangul compatibility jamo, Yi
+        0xA960, 0xA97C, 0xAC00, 0xD7A3, // Hangul
+        0xF900, 0xFAFF, 0xFE10, 0xFE19, 0xFE30, 0xFE6B, 0xFF01, 0xFF60, 0xFFE0, 0xFFE6, // CJK compatibility and full width forms
+        0x16FE0, 0x18DFF, 0x1AFF0, 0x1B2FF, // Tangut, Khitan, Kana supplement, Nushu
+        0x1F004, 0x1F004, 0x1F0CF, 0x1F0CF, 0x1F18E, 0x1F18E, 0x1F191, 0x1F19A, 0x1F1E6, 0x1F202, 0x1F210, 0x1F23B, // Emoji
+        0x1F240, 0x1F248, 0x1F250, 0x1F251, 0x1F260, 0x1F265, 0x1F300, 0x1F320, 0x1F32D, 0x1F335, 0x1F337, 0x1F37C,
+        0x1F37E, 0x1F393, 0x1F3A0, 0x1F3CA, 0x1F3CF, 0x1F3D3, 0x1F3E0, 0x1F3F0, 0x1F3F4, 0x1F3F4, 0x1F3F8, 0x1F43E,
+        0x1F440, 0x1F440, 0x1F442, 0x1F4FC, 0x1F4FF, 0x1F53D, 0x1F54B, 0x1F54E, 0x1F550, 0x1F567, 0x1F57A, 0x1F57A,
+        0x1F595, 0x1F596, 0x1F5A4, 0x1F5A4, 0x1F5FB, 0x1F64F, 0x1F680, 0x1F6C5, 0x1F6CC, 0x1F6CC, 0x1F6D0, 0x1F6D2,
+        0x1F6D5, 0x1F6DF, 0x1F6EB, 0x1F6EC, 0x1F6F4, 0x1F6FF, 0x1F7E0, 0x1F7FF, 0x1F90C, 0x1F93A, 0x1F93C, 0x1F945,
+        0x1F947, 0x1F9FF, 0x1FA70, 0x1FAFF,
+        0x20000, 0x3FFFD, // CJK extensions
+    ];
 
     public static bool IsMultiline(this ReadLineMode mode)
         => mode != ReadLineMode.Singleline;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool TryCopy(ReadOnlySpan<char> source, ref Span<char> destination)
-    {
-        if (source.Length > destination.Length)
-        {
-            return false;
-        }
-
-        source.CopyTo(destination);
-        destination = destination.Slice(source.Length);
-        return true;
-    }
 
     /// <summary>
     /// Gets the index of the last character of the escape sequence that starts at <paramref name="index"/>.
@@ -93,10 +137,34 @@ internal static class SimplePromptHelper
     }
 
     /// <summary>
+    /// Determines whether the text displays anything, as opposed to escape sequences and control characters only.
+    /// </summary>
+    /// <param name="text">The text.</param>
+    /// <returns><see langword="true"/> if the text contains a character to be displayed.</returns>
+    public static bool HasVisibleCharacters(ReadOnlySpan<char> text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (text[i] == '\e')
+            {
+                i = GetEscapeSequenceEnd(text, i);
+            }
+            else if (!char.IsControl(text[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
     /// Estimates the terminal column width of a Unicode code point, without grapheme-cluster shaping.
     /// </summary>
     /// <param name="codePoint">The Unicode code point.</param>
-    /// <returns>Zero for controls and combining marks, two for recognized wide characters, or one otherwise.</returns>
+    /// <returns>
+    /// Zero for control characters, combining marks and invisible format characters, two for wide characters, or one otherwise.
+    /// </returns>
     public static byte GetCharWidth(int codePoint)
     {
         // Fast path: ASCII (the vast majority of the input/output).
@@ -118,74 +186,57 @@ internal static class SimplePromptHelper
             return 1;
         }
 
-        // Extend characters (combining marks)
-        var category = CharUnicodeInfo.GetUnicodeCategory(codePoint);
-        if (category == UnicodeCategory.NonSpacingMark ||
-            category == UnicodeCategory.EnclosingMark ||
-            category == UnicodeCategory.SpacingCombiningMark)
+        // Fast path: Kanji, Hiragana, Katakana and Hangul syllables
+        if (codePoint is (>= 0x4E00 and <= 0x9FFF) or (>= 0x3041 and <= 0x3096) or (>= 0x309B and <= 0x30FF) or (>= 0xAC00 and <= 0xD7A3))
+        {
+            return 2;
+        }
+
+        switch (CharUnicodeInfo.GetUnicodeCategory(codePoint))
+        {
+            case UnicodeCategory.NonSpacingMark:
+            case UnicodeCategory.EnclosingMark:
+                return 0;
+
+            case UnicodeCategory.Format:
+                // Zero-width spaces and joiners, directional controls and tags are invisible,
+                // whereas the marks prepended to numbers in Arabic, Syriac and Kaithi are displayed.
+                return codePoint is (>= 0x0600 and <= 0x0605) or 0x06DD or 0x070F or 0x0890 or 0x0891 or 0x08E2 or 0x110BD or 0x110CD ? (byte)1 : (byte)0;
+        }
+
+        // Hangul vowels and final consonants, which are combined with the initial consonant
+        if (codePoint is (>= 0x1160 and <= 0x11FF) or (>= 0xD7B0 and <= 0xD7FF))
         {
             return 0;
         }
 
-        // Kanji and other CJK characters
-        if ((codePoint >= 0x4E00 && codePoint <= 0x9FFF) ||
-            (codePoint >= 0x3400 && codePoint <= 0x4DBF) ||
-            (codePoint >= 0x20000 && codePoint <= 0x2A6DF) ||
-            (codePoint >= 0x2A700 && codePoint <= 0x2B73F) ||
-            (codePoint >= 0x2B740 && codePoint <= 0x2B81F) ||
-            (codePoint >= 0x2B820 && codePoint <= 0x2CEAF) ||
-            (codePoint >= 0x2CEB0 && codePoint <= 0x2EBEF))
+        return IsWide(codePoint) ? (byte)2 : (byte)1;
+    }
+
+    /// <summary>
+    /// Estimates the terminal column width of a Unicode code point which follows another character.
+    /// </summary>
+    /// <param name="codePoint">The Unicode code point.</param>
+    /// <param name="displayedWidth">
+    /// The width of the preceding character, including the characters combined with it. It is updated for the next code point.
+    /// </param>
+    /// <returns>The columns added by the code point. <see cref="EmojiVariationSelector"/> widens a single-width symbol by one column.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static byte GetCharWidth(int codePoint, ref int displayedWidth)
+    {
+        if (codePoint == EmojiVariationSelector && displayedWidth == 1)
         {
-            return 2;
+            displayedWidth = 2;
+            return 1;
         }
 
-        // Fullwidth characters
-        if ((codePoint >= 0xFF01 && codePoint <= 0xFF60) ||
-            (codePoint >= 0xFFE0 && codePoint <= 0xFFE6))
+        var width = GetCharWidth(codePoint);
+        if (width > 0)
         {
-            return 2;
+            displayedWidth = width;
         }
 
-        // Hiragana and Katakana
-        if ((codePoint >= 0x3040 && codePoint <= 0x309F) ||
-            (codePoint >= 0x30A0 && codePoint <= 0x30FF))
-        {
-            return 2;
-        }
-
-        // Hangul
-        if ((codePoint >= 0xAC00 && codePoint <= 0xD7AF) ||
-            (codePoint >= 0x1100 && codePoint <= 0x11FF) ||
-            (codePoint >= 0x3130 && codePoint <= 0x318F) ||
-            (codePoint >= 0xA960 && codePoint <= 0xA97F) ||
-            (codePoint >= 0xD7B0 && codePoint <= 0xD7FF))
-        {
-            return 2;
-        }
-
-        // Other East Asian wide characters
-        if ((codePoint >= 0x2E80 && codePoint <= 0x2EFF) ||
-            (codePoint >= 0x2F00 && codePoint <= 0x2FDF) ||
-            (codePoint >= 0x3000 && codePoint <= 0x303F) ||
-            (codePoint >= 0x3200 && codePoint <= 0x32FF) ||
-            (codePoint >= 0x3300 && codePoint <= 0x33FF) ||
-            (codePoint >= 0xFE30 && codePoint <= 0xFE4F) ||
-            (codePoint >= 0xF900 && codePoint <= 0xFAFF) ||
-            (codePoint >= 0x2FF0 && codePoint <= 0x2FFF))
-        {
-            return 2;
-        }
-
-        // Emoji and other symbols
-        if ((codePoint >= 0x1F300 && codePoint <= 0x1F9FF) ||
-            (codePoint >= 0x2600 && codePoint <= 0x26FF) ||
-            (codePoint >= 0x2700 && codePoint <= 0x27BF))
-        {
-            return 2;
-        }
-
-        // Default to single width
-        return 1;
+        return width;
     }
 
     /// <summary>
@@ -217,5 +268,46 @@ internal static class SimplePromptHelper
         buffer[0] = 'H';
         destination = buffer.Slice(1);
         return true;
+    }
+
+    private static bool IsWide(int codePoint)
+    {
+        var ranges = WideRanges;
+        var low = 0;
+        var high = (ranges.Length / 2) - 1;
+        while (low <= high)
+        {
+            var i = low + ((high - low) / 2);
+            if (codePoint < ranges[i * 2])
+            {
+                high = i - 1;
+            }
+            else if (codePoint > ranges[(i * 2) + 1])
+            {
+                low = i + 1;
+            }
+            else
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static SearchValues<char> CreateControlCharacters()
+    {
+        Span<char> characters = stackalloc char[0x20 + 0x21];
+        for (var i = 0; i < 0x20; i++)
+        {// C0
+            characters[i] = (char)i;
+        }
+
+        for (var i = 0; i < 0x21; i++)
+        {// DEL and C1
+            characters[0x20 + i] = (char)(0x7F + i);
+        }
+
+        return SearchValues.Create(characters);
     }
 }

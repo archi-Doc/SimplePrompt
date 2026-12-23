@@ -34,14 +34,9 @@ internal sealed partial class SimpleTextRow
 
     #region FiendAndProperty
 
-    private int _length;
-    private int _width;
-
     public SimpleTextLine Line { get; private set; }
 
     public int Index { get; private set; }
-
-    public bool IsInput => this.InputStart >= 0;
 
     public int Top => this.Line.Top + this.Index;
 
@@ -51,9 +46,9 @@ internal sealed partial class SimpleTextRow
 
     public int InputStart { get; private set; }
 
-    public int Length => this._length;
+    public int Length { get; private set; }
 
-    public int Width => this._width;
+    public int Width { get; private set; }
 
     #endregion
 
@@ -62,47 +57,31 @@ internal sealed partial class SimpleTextRow
         this.Line = default!;
     }
 
-    public void Prepare(int start, int inputStart, int length, int width)
+    /// <summary>
+    /// Finds the input position displayed at the specified column, or the nearest one in this row.
+    /// </summary>
+    /// <param name="cursorPosition">The zero-based column.</param>
+    /// <returns>The UTF-16 position in the line.</returns>
+    public int GetNearestInputPosition(int cursorPosition)
     {
-        this.Start = start;
-        this.InputStart = inputStart;
-        this._length = length;
-        this._width = width;
-    }
-
-    public (bool RowChanged, int WidthDiff) AddInput(int lengthDiff, int widthDiff)
-    {
-        var line = this.Line;
-        this._length += lengthDiff;
-        this._width += widthDiff;
-        this.Line._inputLength += lengthDiff;
-        this.Line._inputWidth += widthDiff;
-
-        var previousHeight = line.Height;
-        bool rowChanged = false;
-        bool emptyRow = false;
-        var firstRow = this.Line.Rows[Math.Max(0, this.Index - 1)];
-        firstRow.Arrange(ref rowChanged, ref widthDiff, ref emptyRow);
-        return (previousHeight != line.Height, widthDiff);
-    }
-
-    public void TrimCursorPosition(ref int cursorPosition, out int arrayPosition)
-    {
-        var i = 0;
+        var widths = this.Line.WidthArray;
+        var first = Math.Max(this.Start, this.InputStart);
         var cursor = 0;
-        for (i = this.Start; i < this.End; i++)
+        var i = this.Start;
+        while (i < this.End &&
+            (i < first || cursor < cursorPosition || (i > first && this.Line.IsCombining(i))))
         {
-            if (i >= this.InputStart &&
-                cursor >= cursorPosition)
-            {
-                break;
-            }
-
-            cursor = cursor + this.Line.WidthArray[i];
+            cursor += widths[i++];
         }
 
-        cursorPosition = cursor;
-        arrayPosition = i;
+        if (i == this.End && this.Index < this.Line.Rows.Count - 1)
+        {// The end of a wrapped row is the start of the next row, so stay before the last character.
+            while (i > first && this.Line.IsCombining(--i))
+            {
+            }
+        }
+
+        return i;
     }
 
     public override string ToString()
@@ -110,58 +89,63 @@ internal sealed partial class SimpleTextRow
         return this.Line.CharArray.AsSpan(this.Start, this.Length).ToString();
     }
 
-    internal void Arrange(ref bool rowChanged, ref int widthDiff, ref bool emptyRow)
+    /// <summary>
+    /// Wraps the line from this row to its end at the window width.
+    /// </summary>
+    /// <returns><see langword="true"/> if any row has changed.</returns>
+    /// <remarks>The last row is always narrower than the window: a full row is followed by an empty row, where the cursor is.</remarks>
+    internal bool Arrange()
     {
         // Reflow from this row in one pass. Subsequent offsets must also change when
         // a row remains exactly full; surrogate pairs must stay on the same row.
-        var rows = this.Line.Rows;
+        var line = this.Line;
+        var rows = line.Rows;
+        var widths = line.WidthArray.AsSpan(0, line.TotalLength);
+        var windowWidth = line.WindowWidth;
+        var inputStart = line.IsInput ? line.PromptLength : int.MaxValue;
         var oldCount = rows.Count;
-        var oldLastWidth = rows[^1].Width;
+        var changed = false;
         var position = this.Start;
         var rowIndex = this.Index;
-        while (true)
+        int width;
+        do
         {
             var start = position;
-            var width = 0;
-            while (position < this.Line.TotalLength)
+            width = 0;
+            while (position < widths.Length)
             {
-                var length = char.IsHighSurrogate(this.Line.CharArray[position]) &&
-                    position + 1 < this.Line.TotalLength && char.IsLowSurrogate(this.Line.CharArray[position + 1]) ? 2 : 1;
-                var characterWidth = this.Line.WidthArray[position];
-                if (length == 2)
+                var characterWidth = widths[position];
+                if (width + characterWidth > windowWidth)
                 {
-                    characterWidth += this.Line.WidthArray[position + 1];
-                }
+                    while (position > start && line.IsCombining(position))
+                    {// Wrap before the character, not inside it.
+                        width -= widths[--position];
+                    }
 
-                if (width + characterWidth > this.Line.WindowWidth)
-                {
                     break;
                 }
 
                 width += characterWidth;
-                position += length;
+                position++;
             }
 
-            var row = rowIndex < rows.Count ? rows[rowIndex] : Rent(this.Line);
-            var inputStart = this.Line.IsInput && position >= this.Line.PromptLength ? Math.Max(start, this.Line.PromptLength) : -1;
-            rowChanged |= row.Start != start || row.Length != position - start || row.Width != width;
-            row.Prepare(start, inputStart, position - start, width);
+            var row = rowIndex < rows.Count ? rows[rowIndex] : Rent(line);
+            changed |= row.Start != start || row.Length != position - start || row.Width != width;
+            row.Start = start;
+            row.InputStart = position >= inputStart ? Math.Max(start, inputStart) : -1;
+            row.Length = position - start;
+            row.Width = width;
             rowIndex++;
-            if (position == this.Line.TotalLength && width < this.Line.WindowWidth)
-            {
-                break;
-            }
         }
+        while (position < widths.Length || width == windowWidth);
 
         for (var i = rows.Count - 1; i >= rowIndex; i--)
         {
             Return(rows[i]);
         }
 
-        rowChanged |= oldCount != rows.Count;
-        widthDiff = rows[^1].Width - oldLastWidth;
-        emptyRow = rows[^1].Length == 0;
-        this.Line.UpdateInitialLocation();
+        line.UpdateInitialLocation();
+        return changed || oldCount != rows.Count;
     }
 
     internal int ArrayPositionToCursorPosition(int arrayPosition)
@@ -192,19 +176,13 @@ internal sealed partial class SimpleTextRow
     {
         this.Line = simpleTextLine;
         this.Index = simpleTextLine.Rows.Count;
+        this.Start = 0;
         simpleTextLine.Rows.Add(this);
     }
 
     private void Uninitialize()
-    {
-        var list = this.Line.Rows;
-        list.RemoveAt(this.Index);
-        for (var i = this.Index; i < list.Count; i++)
-        {
-            list[i].Index--;
-        }
-
-        this.Index = 0;
+    {// Rows are always returned from the last one.
+        this.Line.Rows.RemoveAt(this.Index);
         this.Line = default!;
     }
 }

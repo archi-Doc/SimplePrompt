@@ -1,7 +1,6 @@
 ﻿// Copyright (c) All contributors. All rights reserved. Licensed under the MIT license.
 
 using System.Diagnostics.CodeAnalysis;
-using System.Runtime.CompilerServices;
 using Arc;
 using Arc.Collections;
 using Arc.Unit;
@@ -44,19 +43,12 @@ internal sealed class SimpleTextLine
     private readonly List<SimpleTextRow> rows = new();
     private char[] charArray = new char[InitialBufferSize];
     private byte[] widthArray = new byte[InitialBufferSize];
-    private int _promptLength;
-    private int _promptWidth;
-
-    internal int _inputLength;
-    internal int _inputWidth;
 
     public SimpleConsole SimpleConsole { get; private set; }
 
     public ReadLineInstance ReadLineInstance { get; private set; }
 
     public int WindowWidth => this.SimpleConsole._windowWidth;
-
-    public int WindowHeight => this.SimpleConsole._windowHeight;
 
     public int Index { get; internal set; }
 
@@ -70,17 +62,11 @@ internal sealed class SimpleTextLine
 
     public int Height => this.rows.Count;
 
-    public int PromptLength => this._promptLength;
+    public int PromptLength { get; private set; }
 
-    public int PromptWidth => this._promptWidth;
-
-    public int InputLength => this._inputLength;
-
-    public int InputWidth => this._inputWidth;
+    public int InputLength { get; private set; }
 
     public int TotalLength => this.PromptLength + this.InputLength;
-
-    public int TotalWidth => this.PromptWidth + this.InputWidth;
 
     internal List<SimpleTextRow> Rows => this.rows;
 
@@ -96,7 +82,10 @@ internal sealed class SimpleTextLine
         this.ReadLineInstance = default!;
     }
 
-    public bool EndsWithEmptyRow => this.Rows.Count > 0 && this.Rows[this.Rows.Count - 1].Length == 0;
+    /// <summary>
+    /// Gets a value indicating whether the text fills its last row, so that the cursor is on the empty row which follows it.
+    /// </summary>
+    public bool EndsWithEmptyRow => this.rows.Count > 1 && this.rows[this.rows.Count - 1].Width == 0;
 
     internal ReadOnlySpan<char> InputSpan => this.charArray.AsSpan(this.PromptLength, this.InputLength);
 
@@ -190,12 +179,6 @@ internal sealed class SimpleTextLine
 
     internal bool TryGetRowFromArrayPosition(int arrayPosition, [MaybeNullWhen(false)] out SimpleTextRow row)
     {
-        if (this.Rows.Count == 0)
-        {
-            row = default;
-            return false;
-        }
-
         row = this.Rows[this.Rows.Count - 1];
         if (arrayPosition >= row.Start &&
             arrayPosition <= row.End)
@@ -227,210 +210,144 @@ internal sealed class SimpleTextLine
         return false;
     }
 
-    internal void Redraw()
-        => this.Write(0, -1, false, 0, true);
+    /// <summary>
+    /// Determines whether the UTF-16 code unit is the second half of a surrogate pair.
+    /// </summary>
+    /// <param name="position">The UTF-16 position in the line.</param>
+    /// <returns><see langword="true"/> if the preceding code unit is the first half.</returns>
+    internal bool IsSecondHalf(int position)
+        => position > 0 && char.IsLowSurrogate(this.charArray[position]) && char.IsHighSurrogate(this.charArray[position - 1]);
 
-    internal void Write(int startIndex, int endIndex, bool restoreCursor, int removedWidth, bool eraseLine = false)
+    /// <summary>
+    /// Determines whether the character is displayed in the columns of the preceding character, and must stay on the same row.
+    /// </summary>
+    /// <param name="position">The UTF-16 position in the line.</param>
+    /// <returns>
+    /// <see langword="true"/> for the second half of a surrogate pair, combining marks, emoji variation selectors and invisible characters.
+    /// </returns>
+    internal bool IsCombining(int position)
     {
-        if (endIndex < 0)
-        {// The entire line
-            startIndex = 0;
-            endIndex = this.TotalLength;
-        }
-
-        var startCursor = this.GetCursor(startIndex);
-        var endCursor = endIndex == this.TotalLength ? this.GetEndCursor() : this.GetCursor(endIndex);
-        var scroll = endCursor.Top - this.WindowHeight + 1;
-
-        var capacity = checked(Math.Max(this.TotalLength, this.PromptLength + this.InputWidth) + this.Height + removedWidth + 128);
-        var windowBuffer = SimpleConsole.RentWindowBuffer(capacity);
-        var buffer = windowBuffer.AsSpan();
-
-        // Hide cursor
-        SimplePromptHelper.TryCopy(ConsoleHelper.HideCursorSpan, ref buffer);
-
-        var moveCursor = startCursor.Left != this.SimpleConsole._cursorLeft || startCursor.Top != this.SimpleConsole._cursorTop;
-        if (startCursor.Left == 0 && startCursor.RowIndex > 0)
+        if (this.IsSecondHalf(position) || this.charArray[position] == SimplePromptHelper.EmojiVariationSelector)
         {
-            var previousRow = this.rows[startCursor.RowIndex - 1];
-            if (previousRow.Width < this.WindowWidth && previousRow.Top >= 0)
-            {// The previous row ends before the margin because the next wide character does not fit.
-             // It may have just become shorter, so erase the columns after it.
-                SimplePromptHelper.TryCopySetCursor(ref buffer, previousRow.Width, previousRow.Top);
-                SimplePromptHelper.TryCopy(ConsoleHelper.EraseToEndOfLineSpan, ref buffer);
-                moveCursor = true;
-            }
+            return true;
         }
 
-        if (moveCursor)
-        {// Move cursor
-            SimplePromptHelper.TryCopySetCursor(ref buffer, startCursor.Left, startCursor.Top);
-        }
-
-        if (restoreCursor)
-        {// Save cursor
-            SimplePromptHelper.TryCopy(ConsoleHelper.SaveCursorSpan, ref buffer);
-        }
-
-        // Prompt and input
-        var colorSpan = this.SimpleConsole.GetColorEscapeCode(this.ReadLineInstance.Options.InputColor);
-        this.CopyText(ref buffer, startIndex, endIndex, colorSpan);
-
-        if (endCursor.Left == 0)
-        {// New line at the end
-            SimplePromptHelper.TryCopy(SimplePromptHelper.ForceNewLineCursor, ref buffer);
-        }
-
-        // Reset color
-        if (colorSpan.Length > 0)
-        {
-            SimplePromptHelper.TryCopy(ConsoleHelper.ResetAttributesSpan, ref buffer);
-        }
-
-        if (removedWidth > 0 && removedWidth <= buffer.Length)
-        {// Erase the columns that the removed character occupied.
-            buffer.Slice(0, removedWidth).Fill(' ');
-            buffer = buffer.Slice(removedWidth);
-        }
-
-        if (eraseLine)
-        {// Erase line
-            SimplePromptHelper.TryCopy(ConsoleHelper.EraseToEndOfLineSpan, ref buffer);
-        }
-
-        if (restoreCursor)
-        {// Restore cursor
-            SimplePromptHelper.TryCopy(ConsoleHelper.RestoreCursorSpan, ref buffer);
-        }
-
-        // Show cursor
-        SimplePromptHelper.TryCopy(ConsoleHelper.ShowCursorSpan, ref buffer);
-
-        if (scroll > 0)
-        {
-            this.SimpleConsole.Scroll(scroll, true);
-        }
-        else
-        {
-            scroll = 0;
-        }
-
-        this.SimpleConsole.RawConsole.WriteInternal(windowBuffer.AsSpan(0, windowBuffer.Length - buffer.Length));
-        SimpleConsole.ReturnWindowBuffer(windowBuffer);
-
-        if (restoreCursor)
-        {
-            this.SimpleConsole._cursorLeft = startCursor.Left;
-            this.SimpleConsole._cursorTop = startCursor.Top - scroll;
-        }
-        else
-        {
-            this.SimpleConsole._cursorLeft = endCursor.Left;
-            this.SimpleConsole._cursorTop = endCursor.Top - scroll;
-        }
-
-        if (this.SimpleConsole._cursorLeft == 0)
-        {
-            this.SimpleConsole.SetCursorPosition(this.SimpleConsole._cursorLeft, this.SimpleConsole._cursorTop, CursorOperation.None);
-        }
+        // The width of a surrogate pair is assigned to its second half.
+        return this.widthArray[position] == 0 &&
+            !(char.IsHighSurrogate(this.charArray[position]) && (position + 1) < this.TotalLength && this.widthArray[position + 1] > 0);
     }
 
     /// <summary>
-    /// Copies the prompt and input characters from <paramref name="start"/> to <paramref name="end"/>,
-    /// inserting <paramref name="colorSpan"/> where the input starts and masking the input if specified.
+    /// Draws the line from the specified position, and leaves the cursor at the end of the line.
     /// </summary>
-    /// <param name="buffer">The destination buffer. It is sliced by the number of written characters.</param>
-    /// <param name="start">The inclusive UTF-16 start position in the line.</param>
-    /// <param name="end">The exclusive UTF-16 end position in the line.</param>
-    /// <param name="colorSpan">The input color escape code.</param>
-    /// <remarks>
-    /// A row which ends before the right margin (because the next wide character does not fit) is padded with spaces.
-    /// The terminal would otherwise skip those columns, which may still display old characters,
-    /// and a masked wide character would be split across rows.
-    /// </remarks>
-    internal void CopyText(ref Span<char> buffer, int start, int end, ReadOnlySpan<char> colorSpan)
+    /// <param name="position">The UTF-16 position in the line. Rows above the window are skipped.</param>
+    /// <param name="eraseToEndOfLine">Whether to erase the columns after the line, which may display old characters.</param>
+    /// <param name="cursorOperation">The operation performed when the cursor moves to the position.</param>
+    internal void Draw(int position, bool eraseToEndOfLine, CursorOperation cursorOperation)
     {
-        if (!this.TryGetRowFromArrayPosition(start, out var row))
+        var lastRow = this.rows[this.rows.Count - 1];
+        if (lastRow.Top < 0 ||
+            !this.TryGetRowFromArrayPosition(position, out var row))
         {
             return;
         }
 
-        var promptLength = this.PromptLength;
-        var maskingCharacter = this.ReadLineInstance.Options.MaskingCharacter;
+        if (row.Top < 0)
+        {
+            row = this.rows[-this.Top];
+            position = row.Start;
+        }
+        else if (position == row.Start && row.Index > 0)
+        {
+            var previousRow = this.rows[row.Index - 1];
+            if (previousRow.Width < this.WindowWidth && previousRow.Top >= 0)
+            {// The previous row ends before the margin because the next wide character does not fit.
+             // It may have just become shorter, so clear the columns after it.
+                row = previousRow;
+            }
+        }
+
+        this.SimpleConsole.SetCursorPosition(row.ArrayPositionToCursorPosition(position), row.Top, cursorOperation);
+        this.WriteText(position, row);
+        if (eraseToEndOfLine)
+        {
+            this.SimpleConsole.RawConsole.WriteInternal(ConsoleHelper.EraseToEndOfLineSpan);
+        }
+
+        this.SimpleConsole.TrackCursor(lastRow.Width, lastRow.Top);
+    }
+
+    /// <summary>
+    /// Writes the characters from the specified position to the end of the line at the terminal cursor,
+    /// coloring the input and masking it if specified.
+    /// </summary>
+    /// <param name="position">The UTF-16 position in the line.</param>
+    /// <param name="row">The row which contains the position.</param>
+    internal void WriteText(int position, SimpleTextRow row)
+    {
+        var rawConsole = this.SimpleConsole.RawConsole;
+        var masked = this.ReadLineInstance.Options.MaskingCharacter != default;
+        var colorSpan = this.SimpleConsole.GetColorEscapeCode(this.ReadLineInstance.Options.InputColor);
         var colored = false;
         while (true)
         {
-            var rowEnd = Math.Min(row.End, end);
-            if (start < promptLength)
+            var end = row.End;
+            if (position < this.PromptLength)
             {// Prompt
-                var promptEnd = Math.Min(rowEnd, promptLength);
-                SimplePromptHelper.TryCopy(this.charArray.AsSpan(start, promptEnd - start), ref buffer);
-                start = promptEnd;
+                var promptEnd = Math.Min(end, this.PromptLength);
+                rawConsole.WriteInternal(this.charArray.AsSpan(position, promptEnd - position));
+                position = promptEnd;
             }
 
-            if (!colored && start >= promptLength)
-            {// Input color
-                SimplePromptHelper.TryCopy(colorSpan, ref buffer);
-                colored = true;
-            }
-
-            if (start < rowEnd)
+            if (position < end)
             {// Input
-                if (maskingCharacter == default)
+                if (!colored && colorSpan.Length > 0)
                 {
-                    SimplePromptHelper.TryCopy(this.charArray.AsSpan(start, rowEnd - start), ref buffer);
-                }
-                else
-                {
-                    var width = (int)BaseHelper.Sum(this.widthArray.AsSpan(start, rowEnd - start));
-                    if (width <= buffer.Length)
-                    {
-                        buffer.Slice(0, width).Fill(maskingCharacter);
-                        buffer = buffer.Slice(width);
-                    }
+                    rawConsole.WriteInternal(colorSpan);
+                    colored = true;
                 }
 
-                start = rowEnd;
+                this.WriteInput(position, end);
+                position = end;
             }
 
-            var nextIndex = row.Index + 1;
-            if (start >= end || nextIndex >= this.rows.Count)
+            if (row.Index == this.rows.Count - 1)
             {
-                return;
+                break;
             }
 
             var padding = this.WindowWidth - row.Width;
-            if (padding > 0 && padding <= buffer.Length)
+            row = this.rows[row.Index + 1];
+            if (padding == 0)
             {
-                buffer.Slice(0, padding).Fill(' ');
-                buffer = buffer.Slice(padding);
+                continue;
             }
 
-            row = this.rows[nextIndex];
+            // The next character does not fit, and the columns before the margin may display old characters.
+            if (this.IsWide(row.Start) && !(masked && row.Start >= this.PromptLength))
+            {// The terminal moves the wide character to the next row by itself, and does so again when the window is resized.
+                rawConsole.WriteInternal(ConsoleHelper.EraseToEndOfLineSpan);
+            }
+            else
+            {// The terminal would split masking characters, or a symbol and its variation selector.
+                rawConsole.WriteRepeated(' ', padding);
+            }
         }
-    }
 
-    internal (int Left, int Top, int RowIndex) GetCursor(int arrayIndex)
-    {
-        if (arrayIndex < 0 || arrayIndex > this.TotalLength)
+        if (this.EndsWithEmptyRow)
+        {// Complete the deferred wrap, so that the terminal cursor is on the empty row.
+            rawConsole.WriteInternal(SimplePromptHelper.ForceNewLineCursor);
+        }
+
+        if (colored)
         {
-            return (this.InitialCursorPosition, this.Top + this.InitialRowIndex, this.InitialRowIndex);
+            rawConsole.WriteInternal(ConsoleHelper.ResetAttributesSpan);
         }
-
-        if (this.TryGetRowFromArrayPosition(arrayIndex, out var row))
-        {
-            var left = row.ArrayPositionToCursorPosition(arrayIndex);
-            return (left, row.Top, row.Index);
-        }
-
-        return this.GetEndCursor();
     }
 
     internal void Clear()
     {
-        this._inputLength = 0;
-        this._inputWidth = 0;
-
+        this.InputLength = 0;
         this.ResetRows();
     }
 
@@ -443,44 +360,31 @@ internal sealed class SimpleTextLine
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private (int Left, int Top, int RowIndex) GetEndCursor()
-    {
-        var lastIndex = this.Rows.Count - 1;
-        if (lastIndex < 0)
-        {
-            return (this.InitialCursorPosition, this.Top + this.InitialRowIndex, this.InitialRowIndex);
-        }
-
-        return (this.Rows[lastIndex].Width, this.Top + lastIndex, lastIndex);
-    }
-
     private void ResetRows()
     {
         var row = this.rows.Count == 0 ? SimpleTextRow.Rent(this) : this.rows[0];
-        row.Prepare(0, this.IsInput ? this.PromptLength : -1, this.TotalLength, this.TotalWidth);
-        bool rowChanged = false;
-        int widthDiff = 0;
-        bool emptyRow = false;
-        row.Arrange(ref rowChanged, ref widthDiff, ref emptyRow);
+        row.Arrange();
     }
 
-    private int RemoveBuffer(int index, int count)
-    {// Removes 'count' characters at 'index' and returns the removed width.
-        var width = 0;
-        for (var i = 0; i < count; i++)
+    private void WriteInput(int start, int end)
+    {
+        var rawConsole = this.SimpleConsole.RawConsole;
+        var maskingCharacter = this.ReadLineInstance.Options.MaskingCharacter;
+        if (maskingCharacter != default)
         {
-            width += this.widthArray[index + i];
+            rawConsole.WriteRepeated(maskingCharacter, (int)BaseHelper.Sum(this.widthArray.AsSpan(start, end - start)));
+            return;
         }
 
-        var remaining = this.TotalLength - index - count;
-        if (remaining > 0)
-        {
-            this.charArray.AsSpan(index + count, remaining).CopyTo(this.charArray.AsSpan(index));
-            this.widthArray.AsSpan(index + count, remaining).CopyTo(this.widthArray.AsSpan(index));
+        var text = this.charArray.AsSpan(start, end - start);
+        int index;
+        while ((index = text.IndexOfAny(SimplePromptHelper.ControlCharacters)) >= 0)
+        {// Skip control characters such as newlines in queued text, which would move the cursor.
+            rawConsole.WriteInternal(text.Slice(0, index));
+            text = text.Slice(index + 1);
         }
 
-        return width;
+        rawConsole.WriteInternal(text);
     }
 
     private void ProcessDelete(bool backspace)
@@ -503,47 +407,32 @@ internal sealed class SimpleTextLine
             }
         }
 
-        if (!location.TryGetLineAndRow(out var line, out var row))
-        {
-            return;
-        }
-
-        if (location.ArrayPosition >= line.TotalLength)
+        var position = location.ArrayPosition;
+        if (position >= this.TotalLength)
         {
             return;
         }
 
         // A surrogate pair (high surrogate followed by a low surrogate) must be removed as a single character.
-        var removedLength = (char.IsHighSurrogate(this.charArray[location.ArrayPosition]) &&
-            ((location.ArrayPosition + 1) < this.TotalLength) &&
-            char.IsLowSurrogate(this.charArray[location.ArrayPosition + 1])) ? 2 : 1;
-        var removedWidth = this.RemoveBuffer(location.ArrayPosition, removedLength);
-
-        var previousHeight = this.Height;
-        var result = row.AddInput(-removedLength, -removedWidth);
-        // Reflow can move the caret to another row without changing the total height.
-        location.Advance(0);
-        this.Write(location.ArrayPosition, this.TotalLength, true, Math.Max(0, -result.WidthDiff), eraseLine: true);
-
-        if (result.RowChanged)
+        var next = position + 1;
+        if (next < this.TotalLength && this.IsSecondHalf(next))
         {
-            this.ReadLineInstance.HeightChanged(this, this.Height - previousHeight);
+            next++;
         }
+
+        var drawPosition = this.GetDrawPosition(position);
+        this.charArray.AsSpan(next, this.TotalLength - next).CopyTo(this.charArray.AsSpan(position));
+        this.widthArray.AsSpan(next, this.TotalLength - next).CopyTo(this.widthArray.AsSpan(position));
+        this.InputLength -= next - position;
+        this.UpdateSelectorWidths(position);
+        this.Update(location.RowIndex, drawPosition, position, true);
     }
 
     private void ClearLine()
-    {
-        // Drop the content and erase the rest of the row where the input starts.
-        // Rows freed below are cleared by HeightChanged(), so neither masking nor row padding leaves characters behind.
-        var previousHeight = this.Height;
-        this.Clear();
-        this.Write(this.PromptLength, this.TotalLength, true, 0, eraseLine: true);
-        this.ReadLineInstance.CurrentLocation.Reset(this, CursorOperation.ForceSet);
-
-        if (this.Height != previousHeight)
-        {
-            this.ReadLineInstance.HeightChanged(this, this.Height - previousHeight);
-        }
+    {// Drop the content and erase the rest of the row where the input starts.
+        var drawPosition = this.GetDrawPosition(this.PromptLength);
+        this.InputLength = 0;
+        this.Update(0, drawPosition, this.PromptLength, true);
     }
 
     private void ProcessCharBuffer(ReadOnlySpan<char> charBuffer)
@@ -564,47 +453,130 @@ internal sealed class SimpleTextLine
             charBuffer = charBuffer.Slice(0, remaining);
         }
 
+        var location = this.ReadLineInstance.CurrentLocation;
+        var position = location.ArrayPosition;
+        var next = position + charBuffer.Length;
+        var drawPosition = this.GetDrawPosition(position);
+        var following = this.TotalLength - position;
         this.EnsureBuffer(this.TotalLength + charBuffer.Length);
-        if (!this.ReadLineInstance.CurrentLocation.TryGetLineAndRow(out var line, out var row))
-        {
-            return;
-        }
+        this.charArray.AsSpan(position, following).CopyTo(this.charArray.AsSpan(next));
+        this.widthArray.AsSpan(position, following).CopyTo(this.widthArray.AsSpan(next));
+        this.SetText(position, charBuffer);
+        this.InputLength += charBuffer.Length;
+        this.UpdateSelectorWidths(next);
+        this.Update(location.RowIndex, drawPosition, next, drawPosition < position);
+    }
 
-        var position = Math.Min(this.ReadLineInstance.CurrentLocation.ArrayPosition, this.TotalLength);
-        this.charArray.AsSpan(position, this.TotalLength - position).CopyTo(this.charArray.AsSpan(position + charBuffer.Length));
-        charBuffer.CopyTo(this.charArray.AsSpan(position));
-        this.widthArray.AsSpan(position, this.TotalLength - position).CopyTo(this.widthArray.AsSpan(position + charBuffer.Length));
-        var width = 0;
-        for (var i = 0; i < charBuffer.Length; i++)
-        {
-            int w;
-            var c = charBuffer[i];
-            if (char.IsHighSurrogate(c) && (i + 1) < charBuffer.Length && char.IsLowSurrogate(charBuffer[i + 1]))
-            {
-                var codePoint = char.ConvertToUtf32(c, charBuffer[i + 1]);
-                w = SimplePromptHelper.GetCharWidth(codePoint);
-                this.widthArray[position + i++] = 0;
-                this.widthArray[position + i] = (byte)w;
-            }
-            else
-            {
-                w = SimplePromptHelper.GetCharWidth(c);
-                this.widthArray[position + i] = (byte)w;
-            }
-
-            width += w;
-        }
-
+    /// <summary>
+    /// Wraps the line again after its input has changed, draws the change, and moves the cursor to the caret.
+    /// </summary>
+    /// <param name="rowIndex">The index of the row where the input has changed.</param>
+    /// <param name="position">The UTF-16 position where the display has changed.</param>
+    /// <param name="caretPosition">The UTF-16 position of the caret.</param>
+    /// <param name="erase">Whether the line may have become shorter.</param>
+    private void Update(int rowIndex, int position, int caretPosition, bool erase)
+    {
         var previousHeight = this.Height;
-        var result = row.AddInput(charBuffer.Length, width);
-        if (result.RowChanged)
-        {// Height changed
-            this.ReadLineInstance.HeightChanged(this, this.Height - previousHeight);
+        this.rows[Math.Max(0, rowIndex - 1)].Arrange(); // The first character of a row may now fit in the previous row.
+        var heightDiff = this.Height - previousHeight;
+
+        // Reflow can move the caret to another row without changing the total height.
+        var location = this.ReadLineInstance.CurrentLocation;
+        location.SetPosition(caretPosition);
+
+        position = this.GetDrawPosition(position);
+
+        // Hide the cursor unless it stays at the end of the text.
+        var hideCursor = heightDiff != 0 || caretPosition < this.TotalLength;
+        if (heightDiff != 0)
+        {
+            erase = true;
+            this.ReadLineInstance.MoveLines(this.Index + 1, heightDiff);
         }
 
-        this.Write(position, this.TotalLength, false, 0);
-        this.ReadLineInstance.CurrentLocation.Advance(charBuffer.Length);
-        this.ReadLineInstance.CurrentLocation.LocationToCursor();
+        this.Draw(position, erase, hideCursor ? CursorOperation.Hide : CursorOperation.None);
+        location.Restore(hideCursor ? CursorOperation.Show : CursorOperation.None);
+    }
+
+    /// <summary>
+    /// Finds the position from which the line must be drawn to change the character at the specified position.
+    /// </summary>
+    /// <param name="position">The UTF-16 position in the line.</param>
+    /// <returns>The position of the character which displays the combining characters at the position, or the position itself.</returns>
+    private int GetDrawPosition(int position)
+    {
+        while (position > 0 && position < this.TotalLength && this.IsCombining(position))
+        {
+            position--;
+        }
+
+        return position;
+    }
+
+    private bool IsWide(int position)
+        => this.widthArray[position] == 2 ||
+        (char.IsHighSurrogate(this.charArray[position]) && (position + 1) < this.TotalLength && this.widthArray[position + 1] == 2);
+
+    /// <summary>
+    /// Stores characters and their widths. The width of a surrogate pair is assigned to its second half.
+    /// </summary>
+    /// <param name="position">The UTF-16 position in the line.</param>
+    /// <param name="text">The characters.</param>
+    /// <returns>The total width.</returns>
+    private int SetText(int position, ReadOnlySpan<char> text)
+    {
+        text.CopyTo(this.charArray.AsSpan(position));
+        var widths = this.widthArray.AsSpan(position, text.Length);
+        var displayedWidth = this.GetDisplayedWidth(position);
+        var totalWidth = 0;
+        for (var i = 0; i < text.Length; i++)
+        {
+            int codePoint = text[i];
+            if (char.IsHighSurrogate(text[i]) && (i + 1) < text.Length && char.IsLowSurrogate(text[i + 1]))
+            {
+                widths[i] = 0;
+                codePoint = char.ConvertToUtf32(text[i], text[i + 1]);
+                i++;
+            }
+
+            var width = SimplePromptHelper.GetCharWidth(codePoint, ref displayedWidth);
+            widths[i] = width;
+            totalWidth += width;
+        }
+
+        return totalWidth;
+    }
+
+    /// <summary>
+    /// Gets the width of the character before the specified position, including the characters combined with it.
+    /// </summary>
+    /// <param name="position">The UTF-16 position in the line.</param>
+    /// <returns>The width.</returns>
+    private int GetDisplayedWidth(int position)
+    {
+        var width = 0;
+        while (position > 0)
+        {
+            width += this.widthArray[--position];
+            if (!this.IsCombining(position))
+            {
+                break;
+            }
+        }
+
+        return width;
+    }
+
+    private void UpdateSelectorWidths(int position)
+    {// The width of an emoji variation selector depends on the preceding character, which has changed.
+        for (; position < this.TotalLength && this.IsCombining(position); position++)
+        {
+            if (this.charArray[position] == SimplePromptHelper.EmojiVariationSelector)
+            {
+                var displayedWidth = this.GetDisplayedWidth(position);
+                this.widthArray[position] = SimplePromptHelper.GetCharWidth(SimplePromptHelper.EmojiVariationSelector, ref displayedWidth);
+            }
+        }
     }
 
     private void EnsureBuffer(int capacity)
@@ -621,34 +593,63 @@ internal sealed class SimpleTextLine
     {
         // this.Uninitialize();
 
-        this.EnsureBuffer(prompt.Length);
-        prompt.CopyTo(this.charArray);
-        for (var i = 0; i < prompt.Length; i++)
+        var column = 0;
+        while (true)
         {
-            var c = this.charArray[i];
-            if (char.IsHighSurrogate(c) && (i + 1) < prompt.Length && char.IsLowSurrogate(this.charArray[i + 1]))
-            {// A surrogate pair: the width is assigned to the low surrogate (the same layout as the input buffer).
-                this.widthArray[i++] = 0;
-                this.widthArray[i] = SimplePromptHelper.GetCharWidth(char.ConvertToUtf32(c, this.charArray[i]));
-            }
-            else
+            var index = prompt.IndexOfAny(SimplePromptHelper.ControlCharacters);
+            if (index < 0)
             {
-                this.widthArray[i] = SimplePromptHelper.GetCharWidth(c);
+                index = prompt.Length;
             }
-        }
 
-        this._promptLength = prompt.Length;
-        this._promptWidth = (int)BaseHelper.Sum(this.widthArray.AsSpan(0, this.PromptLength));
+            column += this.AppendPrompt(prompt.Slice(0, index));
+            if (index == prompt.Length)
+            {
+                break;
+            }
+
+            prompt = prompt.Slice(index);
+            var length = 1;
+            if (prompt[0] == '\e')
+            {// Escape sequences, such as colors, occupy no column.
+                length = SimplePromptHelper.GetEscapeSequenceEnd(prompt, 0) + 1;
+                this.AppendPrompt(prompt.Slice(0, length), true);
+            }
+            else if (prompt[0] == '\t')
+            {// A tab moves the cursor without erasing, and its width depends on the column.
+                column += this.AppendPrompt("        ".AsSpan(column % SimplePromptHelper.TabWidth));
+            }
+            else if (prompt[0] == '\a')
+            {
+                this.AppendPrompt(prompt.Slice(0, length), true);
+            }
+
+            // The other control characters are omitted because they would move the cursor.
+            prompt = prompt.Slice(length);
+        }
 
         this.ResetRows();
     }
 
+    private int AppendPrompt(ReadOnlySpan<char> text, bool invisible = false)
+    {
+        var position = this.PromptLength;
+        this.EnsureBuffer(position + text.Length);
+        this.PromptLength += text.Length;
+        if (invisible)
+        {
+            text.CopyTo(this.charArray.AsSpan(position));
+            this.widthArray.AsSpan(position, text.Length).Clear();
+            return 0;
+        }
+
+        return this.SetText(position, text);
+    }
+
     private void Initialize(SimpleConsole simpleConsole, ReadLineInstance readLineInstance, int index, ReadOnlySpan<char> prompt, bool isInput)
     {
-        this._promptLength = 0;
-        this._promptWidth = 0;
-        this._inputLength = 0;
-        this._inputWidth = 0;
+        this.PromptLength = 0;
+        this.InputLength = 0;
         this.SimpleConsole = simpleConsole;
         this.ReadLineInstance = readLineInstance;
         this.Index = index;

@@ -33,9 +33,9 @@ A .NET console library for editable prompts, multiline input, and output above a
 
 ## Requirements
 
-SimplePrompt targets **.NET 10**. Use .NET SDK 10.0.400 or later to build this repository with its current dependency analyzers.
+SimplePrompt targets **.NET 11**. Use the .NET 11 SDK (11.0.100 or later) to build this repository.
 
-Interactive input requires a terminal that supports ANSI/VT cursor control, such as Windows Terminal or a Linux/macOS terminal. On Unix, SimplePrompt reads terminal input directly and decodes key sequences.
+Interactive input requires a terminal that supports ANSI/VT cursor control, such as Windows Terminal or a Linux/macOS terminal. SimplePrompt enables this support in Windows console windows, where it is off by default. On Unix, SimplePrompt reads terminal input directly and decodes key sequences.
 
 ## Quick Start
 
@@ -94,7 +94,7 @@ The following examples assume `simpleConsole = SimpleConsole.Instance` and `usin
 
 Accessing `SimpleConsole.Instance` initializes the singleton once, attempts to select UTF-8 output, and replaces `Console.Out` and `Console.In`.
 
-- `Console.Write()`, `Console.WriteLine()`, and writes through `Console.Out` use SimplePrompt's output handling.
+- `Console.Write()`, `Console.WriteLine()`, and writes through `Console.Out` use SimplePrompt's output handling. They can be called from any thread while a read is pending.
 - Synchronous `Console.ReadLine()` and `Console.In.ReadLine()` use single-line input with no prompt, a 1024-code-unit limit, and empty input allowed. They use their own options, independently of `DefaultReadLineOptions`.
 - These synchronous reads return null after worker termination, allowing normal end-of-input loops to stop.
 - The installed reader only overrides synchronous `ReadLine`; it does not forward general character or block reads to the original reader.
@@ -102,7 +102,7 @@ Accessing `SimpleConsole.Instance` initializes the singleton once, attempts to s
 
 `SimpleConsole` implements `Arc.Unit.IConsoleService`. Its interface `ReadLineAsync(cancellationToken)` uses `DefaultReadLineOptions`; interface `ReadKey` and `KeyAvailable` call the corresponding `Console` APIs directly.
 
-Rendered output goes to the writer captured at initialization, including redirected standard output. Cursor escape sequences can still appear in redirected output. Reading a file or pipe through redirected stdin is not supported by `SimpleConsole.ReadLineAsync()`; preserve the original `Console.In` before initialization if your application needs to read it.
+Rendered output goes to standard output, including when it is redirected, or to the writer that the application installed with `Console.SetOut()` before initialization. Cursor escape sequences can still appear in redirected output. Reading a file or pipe through redirected stdin is not supported by `SimpleConsole.ReadLineAsync()`; preserve the original `Console.In` before initialization if your application needs to read it.
 
 ## ReadLineOptions
 
@@ -121,7 +121,7 @@ These defaults apply to `new ReadLineOptions()`:
 
 | Property | Default | Meaning |
 | --- | --- | --- |
-| `Prompt` | `"> "` | Input prompt. May contain newlines; input starts on its last line. |
+| `Prompt` | `"> "` | Input prompt. May contain newlines, tabs, and escape sequences such as colors; input starts on its last line. |
 | `InputColor` | `ConsoleColor.Yellow` | Input text color. |
 | `MaxInputLength` | `65536` | Input limit in UTF-16 code units; excess input is discarded. |
 | `AllowEmptyInput` | `false` | Allows Enter to submit input with no characters. Blank lines within nonempty multiline input are allowed regardless. |
@@ -154,7 +154,7 @@ These defaults apply to `new ReadLineOptions()`:
 | Up / Down | Moves between displayed rows and input lines in multiline mode. |
 | Ctrl+U | Clears the current input line. |
 
-Tab, Insert, and command history are not implemented. Editing preserves surrogate pairs but does not treat every Unicode grapheme cluster as a single unit; rendered widths also depend on the terminal.
+Tab, Insert, and command history are not implemented. Editing preserves surrogate pairs but does not treat every Unicode grapheme cluster as a single unit: combining marks and variation selectors are displayed with the preceding character but edited separately. Rendered widths also depend on the terminal.
 
 On Unix, a standalone Escape waits about 100 milliseconds to distinguish it from a terminal key sequence, plus the usual input polling delay.
 
@@ -171,9 +171,13 @@ Console.Out.WriteLine("Output through Console.Out works too.");
 
 During a pending read, a nonempty `Write()` also ends the output line before redrawing the prompt. Without a pending read, `Write()` does not append a newline. Numeric overloads use the underlying writer's format provider.
 
-`WriteLine()` always appends a newline, including when its argument already ends in `\n`. Calling `Write("text")` followed by `WriteLine()` preserves the text. `Console.Out` also accepts `StringBuilder` and formatted objects.
+`WriteLine()` always appends a newline, including when its argument already ends in `\n`. Calling `Write("text")` followed by `WriteLine()` preserves the text. `Console.Out` also accepts `StringBuilder`, `Rune`, and formatted objects. The halves of a surrogate pair written one after the other are joined.
+
+Carriage returns, backspaces, and tabs keep their usual effect, so progress displays such as `Write("50%\r")` and spinners work while no read is pending. Each output replaces what its row displayed before.
 
 Omit the color argument to leave the output color unchanged. `EnableColor = false` suppresses SimplePrompt-generated color sequences, but does not strip caller-supplied ANSI sequences or disable cursor control. Direct writes to `UnderlyingTextWriter` bypass prompt redrawing and cursor tracking.
+
+On Unix, .NET locks `Console.Out` during every write to the console, and so does SimplePrompt. Do not wait for input while holding that lock, as in `lock (Console.Out) { Console.ReadLine(); }`; the read would never complete.
 
 ### Multiline Input
 
@@ -277,7 +281,7 @@ simpleConsole.EnqueueLine("example");
 var result = await simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine);
 ```
 
-Null or empty text attempts an empty submission. Embedded newlines are literal text, not separate Enter events. Use `EnqueueKey()` for editing keys or an Enter event; these pass through the key hooks:
+Null or empty text attempts an empty submission. Embedded newlines are literal text, not separate Enter events. Control characters are kept in the result but not displayed. Use `EnqueueKey()` for editing keys or an Enter event; these pass through the key hooks:
 
 ```csharp
 simpleConsole.EnqueueKey(new ConsoleKeyInfo('a', ConsoleKey.A, false, false, false));
@@ -307,6 +311,8 @@ Shutdown leaves the installed `Console.In` and `Console.Out` in place. Synchrono
 `Clear(false)` erases the visible screen with an ANSI sequence. `Clear(true)` calls `Console.Clear()`. Both redraw active input; clearing terminal scrollback is not guaranteed.
 
 `CursorLeft`, `CursorTop`, and `GetCursorPosition()` return tracked zero-based coordinates. They do not query the terminal when read. `WindowWidth` and `WindowHeight` are refreshed periodically, with minimum values of 30 columns and 10 rows. Accessing these static members also initializes the singleton.
+
+After the window has been resized, the active prompt and input are drawn again at the new width. Input taller than the window displays its last rows; the others appear again when there is room.
 
 Output that bypasses SimplePrompt is not tracked: writes to `Console.OpenStandardOutput()`, `Console.Error`, or `UnderlyingTextWriter`, and child processes sharing the console. On Windows, each new read reads the console's cursor position before drawing its prompt, so the prompt starts at the beginning of a line and editing stays on the prompt row. To write after such output, call `SynchronizeCursorPosition()` first; `CursorLeft` then tells whether the output ended in the middle of a line:
 
@@ -360,7 +366,7 @@ dotnet publish AotSmokeTest/AotSmokeTest.csproj -c Release -r win-x64 -o artifac
 ./artifacts/aot/AotSmokeTest.exe
 ```
 
-On Linux or macOS, publish for that platform and run `./artifacts/aot/AotSmokeTest`. Also verify terminal input and redirected output through a pseudo-terminal:
+On Linux or macOS, publish for that platform and run `./artifacts/aot/AotSmokeTest`. Also verify terminal input, concurrent output, and redirected output through a pseudo-terminal:
 
 ```sh
 python3 AotSmokeTest/terminal_test.py artifacts/aot/AotSmokeTest
@@ -376,12 +382,12 @@ Run from the repository root:
 dotnet build -c Release
 dotnet test --project xUnitTest/xUnitTest.csproj -c Release
 dotnet tool restore
-dotnet coverage collect -s xUnitTest/coverage.config.xml -f cobertura -o artifacts/coverage.cobertura.xml "dotnet xUnitTest/bin/Release/net10.0/xUnitTest.dll"
+dotnet coverage collect -s xUnitTest/coverage.config.xml -f cobertura -o artifacts/coverage.cobertura.xml "dotnet xUnitTest/bin/Release/net11.0/xUnitTest.dll"
 ```
 
 The [coverage configuration](xUnitTest/coverage.config.xml) measures the SimplePrompt library. CI uploads the Cobertura report as the `code-coverage` artifact. Use the report's line and branch results to identify untested paths; the NativeAOT and pseudo-terminal checks above cover additional runtime integration.
 
-Console tests share a serialized fixture because the singleton replaces process-wide streams. Regression tests cover wrapped prompts, exact row boundaries, wide-character insertion, surrogate pairs, multiline resets, output formatting, and input validation. Display tests feed the output to an xterm-compatible screen model, including deferred wrapping at the right margin, and compare the rendered rows and cursor with the tracked state after randomized editing. Allocation tests check warmed-up validation and submission paths. Windows coverage cannot exercise Unix stdin, signals, or pseudo-terminal I/O; use the platform-specific CI jobs for those paths.
+Tests of the singleton share a serialized fixture because it replaces process-wide streams; other display tests drive independent consoles without the input worker. Regression tests cover wrapped prompts, exact row boundaries, wide-character insertion, surrogate pairs, multiline resets, output formatting, and input validation. Display tests feed the output to an xterm-compatible screen model, including deferred wrapping at the right margin, and compare the rendered rows and cursor with the tracked state after randomized editing and window resizing, with and without terminals that rewrap their rows. Allocation tests check warmed-up validation and submission paths. Windows coverage cannot exercise Unix stdin, signals, or pseudo-terminal I/O; use the platform-specific CI jobs for those paths.
 
 On Linux or macOS, test the pseudo-terminal harness itself before running the native executable:
 
@@ -393,7 +399,7 @@ python3 -m unittest discover -s AotSmokeTest -p 'test_terminal_test.py'
 
 The input worker reuses one timer, including when an execution group is assigned. Input lines and rows are pooled. Row lookup and cursor restoration use binary search, short cursor sequences use stack buffers, and completed input is copied directly into its result string. Clearing an input line reuses its prompt rows; clearing multiline input removes lines from the end to avoid repeated list shifts.
 
-Queued text is inserted directly from its source span, avoiding staging copies and repeated layout passes. Rendering buffers are pooled and sized for the operation.
+Queued text is inserted directly from its source span, avoiding staging copies and repeated layout passes. Each update, such as a key press or output above the prompt, is collected in a reused buffer and written to the terminal at once, which avoids flicker. While editing, the text before the change is not drawn again.
 
 Terminal capability initialization reads spans and avoids temporary arrays and concatenated modifier-name strings.
 
@@ -405,7 +411,7 @@ Run the allocation and throughput benchmarks with a null output sink:
 dotnet run --project Benchmark/Benchmark.csproj -c Release -- --filter '*HotPathBenchmark*'
 ```
 
-These benchmarks exclude terminal rendering and the input polling delay. They measure yes/no validation, single-line submission, `StringBuilder` output, and an already boxed number. Measure real terminal workloads separately before drawing end-to-end latency conclusions.
+These benchmarks run in process and exclude terminal rendering and the input polling delay. They measure yes/no validation, single-line submission, `StringBuilder` output, and an already boxed number. Measure real terminal workloads separately before drawing end-to-end latency conclusions.
 
 ## Repository Projects
 
