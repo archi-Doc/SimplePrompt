@@ -13,7 +13,6 @@ Public API renames made after version 0.27.0. Behavior is unchanged; only names 
 | 5 | Method | `SimpleConsole.EnqueueInput(text)` | `SimpleConsole.EnqueueLine(text)` |
 | 6 | Parameter | `SimpleConsole.Clear(bool clearBuffer)` | `SimpleConsole.Clear(bool clearScreenBuffer)` |
 | 7 | Property | `SimpleConsole.DefaultOptions` | `SimpleConsole.DefaultReadLineOptions` |
-| 8 | Parameter | `SimpleConsole.Write/WriteLine(string? message, ...)` and `(ReadOnlySpan<char> message, ...)` | `value` |
 
 ## Migration
 
@@ -27,11 +26,10 @@ Apply these replacements to C# sources that reference SimplePrompt:
 | `EnqueueInput(` | `EnqueueLine(` |
 | `DefaultOptions` (on `SimpleConsole`) | `DefaultReadLineOptions` |
 | `clearBuffer:` | `clearScreenBuffer:` |
-| `message:` (in `Write`/`WriteLine` calls) | `value:` |
 
 Notes:
 
-- #6 and #8 only break callers that use named arguments.
+- #6 only breaks callers that use named arguments.
 - Do not rename `Console.ReadLine()` or `TextReader.ReadLine()`; only `SimpleConsole.ReadLine` changed.
 - `IConsoleService.ReadLineAsync(CancellationToken)` from `Arc.Unit` is unchanged.
 - XML doc `cref` references also need updating, e.g. `ReadLine(ReadLineOptions?, CancellationToken)` -> `ReadLineAsync(ReadLineOptions?, CancellationToken)`.
