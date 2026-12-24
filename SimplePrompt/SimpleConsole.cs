@@ -16,13 +16,41 @@ using SimplePrompt.Internal;
 namespace SimplePrompt;
 
 /// <summary>
-/// Provides asynchronous console input with line editing, custom prompts, and output above active input.
+/// Reads console input with line editing, custom prompts, and validation, and displays output above the input being typed.
 /// </summary>
 /// <remarks>
-/// While a read is pending, nonempty Write calls also end the output line before redrawing the prompt.
-/// Numeric output uses <see cref="UnderlyingTextWriter"/>'s format provider.
-/// WriteLine appends a newline even when the message already ends with one.
+/// <para>
+/// Use the only instance, <see cref="Instance"/>. There is no public constructor, and nothing needs to be disposed.
+/// All members can be called from any thread.
+/// </para>
+/// <para>
+/// While a read is pending, output from this class and from <see cref="Console.Out"/> appears above the prompt.
+/// Every write then ends its line, so write a complete line with a single call.
+/// Numbers are formatted with the format provider of <see cref="UnderlyingTextWriter"/>, normally the current culture.
+/// </para>
+/// <para>
+/// The cursor position is tracked, not queried. Do not use members of <see cref="Console"/> that move the cursor or read keys, such as
+/// <see cref="Console.Clear"/> and <see cref="Console.ReadKey()"/>. Use <see cref="Clear"/> and key hooks instead.
+/// </para>
+/// <para>
+/// As an <see cref="IConsoleService"/>, this class reads with <see cref="DefaultReadLineOptions"/>.
+/// ReadKey and KeyAvailable of that interface call <see cref="Console"/> directly and compete with pending reads for keys.
+/// </para>
 /// </remarks>
+/// <example>
+/// <code>
+/// using Arc.Unit; // InputResult, InputResultKind
+/// using SimplePrompt;
+///
+/// var simpleConsole = SimpleConsole.Instance;
+/// var options = ReadLineOptions.SingleLine with { Prompt = "Name> ", CancelOnEscape = true };
+/// var result = await simpleConsole.ReadLineAsync(options);
+/// if (result.IsSuccess)
+/// {
+///     simpleConsole.WriteLine($"Hello, {result.Text}!", ConsoleColor.Green);
+/// }
+/// </code>
+/// </example>
 public partial class SimpleConsole : IConsoleService // , IDisposable
 {
     private const int MaxQueuedKeys = 32 * 1024;
@@ -40,13 +68,24 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     private static readonly Lazy<SimpleConsole> LazyInstance = new(CreateInstance, LazyThreadSafetyMode.ExecutionAndPublication);
 
     /// <summary>
-    /// Gets the singleton console, initialized once on first access.
+    /// Gets the only instance. The first access replaces <see cref="Console.Out"/> and <see cref="Console.In"/>, and starts the input worker.
     /// </summary>
     /// <remarks>
-    /// Replaces <see cref="Console.Out"/> and <see cref="Console.In"/>, routing output and synchronous
-    /// <see cref="Console.ReadLine"/> calls through this instance. The reader overrides synchronous ReadLine only.
-    /// Synchronous ReadLine returns null after worker termination.
-    /// Leaves <see cref="Console.ReadKey()"/>, <see cref="Console.KeyAvailable"/>, and <see cref="Console.Error"/> unchanged.
+    /// <para>
+    /// Access it at startup, before other code stores <see cref="Console.Out"/> or <see cref="Console.In"/>, and do not replace them afterwards.
+    /// To redirect or capture the output, call <see cref="Console.SetOut"/> before the first access.
+    /// The output encoding is set to UTF-8 if possible.
+    /// </para>
+    /// <para>
+    /// <see cref="Console.ReadLine"/> then reads a single line of up to 1024 UTF-16 code units, which may be empty, without a prompt.
+    /// It returns <see langword="null"/> after the <see cref="ExecutionGroup"/> has terminated.
+    /// <see cref="Console.Read"/> and the other methods that read characters report the end of input.
+    /// </para>
+    /// <para>
+    /// Only keys from a terminal are read. Standard input that is redirected from a file or a pipe is ignored, so reads wait for
+    /// <see cref="EnqueueLine"/>, <see cref="EnqueueKey"/>, or cancellation. If the program accepts redirected input, read it from
+    /// <see cref="Console.In"/> before the first access.
+    /// </para>
     /// </remarks>
     public static SimpleConsole Instance => LazyInstance.Value;
 
@@ -62,57 +101,77 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     #region FieldAndProperty
 
     /// <summary>
-    /// Gets or sets the execution group controlling the input worker's lifetime.
+    /// Gets or sets the group whose termination shuts down input. Defaults to <see langword="null"/>, which accepts input until the process exits.
     /// </summary>
     /// <remarks>
-    /// Defaults to null, which leaves the worker running until process exit.
-    /// Group termination stops the worker permanently; pending and subsequent reads return <see cref="InputResultKind.Terminated"/>.
-    /// Termination is observed on the next input poll, normally within 10 milliseconds.
-    /// The installed console streams remain in place; synchronous ReadLine returns null after termination.
+    /// After the group has terminated, pending reads complete with <see cref="InputResultKind.Terminated"/>, normally within 10 milliseconds.
+    /// The shutdown is permanent: every later read returns <see cref="InputResultKind.Terminated"/>, even if this property is changed,
+    /// and <see cref="Console.ReadLine"/> returns <see langword="null"/>. Output still works.
     /// </remarks>
+    /// <example>
+    /// <code>
+    /// using Arc.Threading; // ExecutionRoot
+    ///
+    /// // Shut down input when Ctrl+C is pressed. By default, Ctrl+C ends the process.
+    /// var root = new ExecutionRoot();
+    /// SimpleConsole.Instance.ExecutionGroup = root;
+    /// Console.CancelKeyPress += (_, e) =>
+    /// {
+    ///     e.Cancel = true;
+    ///     root.RequestTermination();
+    /// };
+    /// </code>
+    /// </example>
     public ExecutionGroup? ExecutionGroup { get; set; }
 
     /// <summary>
-    /// Gets or sets the global hook for terminal keys and keys injected by <see cref="EnqueueKey"/>.
+    /// Gets or sets the hook that receives every key first, even while no read is pending. Defaults to <see langword="null"/>.
     /// </summary>
     /// <remarks>
-    /// Runs before the per-read hook, including while idle. Any result other than
-    /// <see cref="KeyInputHookResult.NotHandled"/> discards the key without canceling a read.
+    /// Receives keys from the terminal and from <see cref="EnqueueKey"/>, but not text from <see cref="EnqueueLine"/>.
+    /// Any result other than <see cref="KeyInputHookResult.NotHandled"/> discards the key.
+    /// <see cref="KeyInputHookResult.Cancel"/> does not cancel a read here; use <see cref="ReadLineOptions.KeyInputHook"/> for that.
     /// </remarks>
     public KeyInputHook? KeyInputHook { get; set; }
 
     /// <summary>
-    /// Gets or sets a value indicating whether SimplePrompt emits color sequences. Defaults to <see langword="true"/>.
+    /// Gets or sets a value indicating whether <c>color</c> arguments and <see cref="ReadLineOptions.InputColor"/> are applied.
+    /// Defaults to <see langword="true"/>.
     /// </summary>
-    /// <remarks>Does not remove caller-supplied escape sequences or disable cursor control.</remarks>
+    /// <remarks>Escape sequences in the text itself, and those that move the cursor or erase text, are written in either case.</remarks>
     public bool EnableColor { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets a value indicating whether keys received while idle are kept for the next read. Defaults to <see langword="true"/>.
+    /// Gets or sets a value indicating whether keys pressed while no read is pending are kept for the next read.
+    /// Defaults to <see langword="true"/>.
     /// </summary>
     /// <remarks>
-    /// Retains up to 32768 idle key events and discards excess keys. Active reads process larger bursts over multiple polls.
-    /// Does not affect <see cref="EnqueueLine"/>.
+    /// Up to 32768 keys are kept, and the rest are discarded. To ignore such keys, set <see langword="false"/> at startup,
+    /// because keys that are already kept remain. Text from <see cref="EnqueueLine"/> is always kept.
     /// </remarks>
     public bool BufferKeyInputWhileIdle { get; set; } = true;
 
     /// <summary>
-    /// Gets or sets the options used when <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/> is called without options.
+    /// Gets or sets the options of reads that do not specify any. Defaults to <c>new ReadLineOptions()</c>, which allows multiline input.
     /// </summary>
-    /// <remarks>Initially uses a new <see cref="ReadLineOptions"/> with default settings.</remarks>
+    /// <remarks>
+    /// Changes apply to later reads. <see cref="Console.ReadLine"/> does not use these options.
+    /// If only single lines are expected, assign options based on <see cref="ReadLineOptions.SingleLine"/>.
+    /// </remarks>
     public ReadLineOptions DefaultReadLineOptions { get; set; }
 
     /// <summary>
-    /// Gets the output writer captured when this instance was created.
+    /// Gets the writer that <see cref="Console.Out"/> referred to before it was replaced.
     /// </summary>
     /// <remarks>
-    /// Has the same destination as rendered output. Direct writes bypass prompt redrawing and cursor tracking;
-    /// see <see cref="SynchronizeCursorPosition"/>.
+    /// Writes text as it is, whereas other output contains escape sequences even if it is redirected, so use this writer for
+    /// output that is read by other programs. In a terminal, it bypasses the prompt and the tracked cursor: do not use it while a read is pending,
+    /// and see <see cref="SynchronizeCursorPosition"/>.
     /// </remarks>
     public TextWriter UnderlyingTextWriter => this.simpleTextWriter.UnderlyingTextWriter;
 
     /// <summary>
-    /// Gets a value indicating whether at least one <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/> operation is in progress.
+    /// Gets a value indicating whether any read is pending, including one started by <see cref="Console.ReadLine"/>.
     /// </summary>
     public bool IsReadLineInProgress
     {
@@ -190,18 +249,55 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     }
 
     /// <summary>
-    /// Asynchronously reads console input using the specified editing and validation options.
+    /// Displays a prompt and reads input until it is submitted with Enter, canceled, or terminated.
     /// </summary>
-    /// <param name="options">The input options, or null to use <see cref="DefaultReadLineOptions"/>.</param>
-    /// <param name="cancellationToken">The token used to cancel this read.</param>
-    /// <returns>A task whose result indicates success, cancellation, or execution group termination.</returns>
+    /// <param name="options">
+    /// The prompt, editing, and validation options, or <see langword="null"/> to use <see cref="DefaultReadLineOptions"/>.
+    /// </param>
+    /// <param name="cancellationToken">
+    /// The token that cancels this read, for example after a timeout. The task then returns <see cref="InputResultKind.Canceled"/>
+    /// instead of throwing an exception.
+    /// </param>
+    /// <returns>
+    /// A task that returns the text in <see cref="InputResult.Text"/> and one of the following in <see cref="InputResult.Kind"/>.
+    /// <list type="bullet">
+    /// <item><description>
+    /// <see cref="InputResultKind.Success"/>: the input was submitted.
+    /// </description></item>
+    /// <item><description>
+    /// <see cref="InputResultKind.Canceled"/>: the token, <see cref="ReadLineOptions.CancelOnEscape"/>, or
+    /// <see cref="ReadLineOptions.KeyInputHook"/> canceled the read. The text is empty.
+    /// </description></item>
+    /// <item><description>
+    /// <see cref="InputResultKind.Terminated"/>: the <see cref="ExecutionGroup"/> has terminated. The text is empty.
+    /// Leave input loops, because every later read returns this immediately.
+    /// </description></item>
+    /// </list>
+    /// <see cref="InputResultKind.No"/> is never returned.
+    /// </returns>
     /// <remarks>
-    /// The latest read receives input; an earlier pending read resumes when it completes.
-    /// Hooks may start nested reads but must not synchronously wait for their completion.
-    /// After termination and cancellation checks, reusing the same options object returns its pending task
-    /// and retains that read's original cancellation token. New reads take a copy of the options.
-    /// Cancellation returns a result rather than canceling the task. Hook exceptions fault the task.
+    /// <para>
+    /// If another read is pending, the new read is nested: it receives the input first, and the earlier read continues after it completes.
+    /// However, if the options object is the same as that of a pending read, the task of that read is returned, and it keeps its original
+    /// cancellation token. This includes two reads that use <see cref="DefaultReadLineOptions"/>. Pass a copy (<c>options with { }</c>) to nest them.
+    /// </para>
+    /// <para>
+    /// The prompt always starts at the beginning of a line, below any text written before the read.
+    /// Use <see cref="ReadLineOptions.Prompt"/> for a label before the input. The prompt stays on the screen after the read, even if it was canceled.
+    /// </para>
+    /// <para>
+    /// The task fails only if a hook throws an exception. Hooks may start a read, but must not wait for it.
+    /// On Unix, do not wait for a read while holding a lock on <see cref="Console.Out"/>. In both cases, the read would never complete.
+    /// </para>
     /// </remarks>
+    /// <example>
+    /// <code>
+    /// using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+    /// var options = ReadLineOptions.SingleLine with { Prompt = "Name> " };
+    /// var result = await SimpleConsole.Instance.ReadLineAsync(options, cts.Token);
+    /// var name = result.IsSuccess ? result.Text : "(none)";
+    /// </code>
+    /// </example>
     public Task<InputResult> ReadLineAsync(ReadLineOptions? options = default, CancellationToken cancellationToken = default)
     {
         options ??= this.DefaultReadLineOptions;
@@ -249,12 +345,13 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     }
 
     /// <summary>
-    /// Clears the console and redraws any active prompt and input.
+    /// Clears the screen, moves the cursor to the top left, and displays the prompt and input of a pending read again.
     /// </summary>
     /// <param name="clearScreenBuffer">
-    /// True to clear the screen buffer by calling <see cref="Console.Clear"/>; false to erase only the visible screen using an ANSI sequence.
+    /// <see langword="true"/> to clear the whole screen buffer with <see cref="Console.Clear"/>;
+    /// <see langword="false"/> to erase only the visible screen with an escape sequence.
     /// </param>
-    /// <remarks>Scrollback behavior depends on the terminal; clearing scrollback is not guaranteed.</remarks>
+    /// <remarks>Use this method instead of <see cref="Console.Clear"/>. Whether the scrollback is cleared depends on the terminal.</remarks>
     public void Clear(bool clearScreenBuffer)
     {
         using (this.EnterOutputScope())
@@ -283,21 +380,33 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     }
 
     /// <summary>
-    /// Replaces the tracked cursor position with the console's actual position.<br/>
-    /// Call this after output that bypassed this instance, such as writes to the raw standard streams,
-    /// <see cref="Console.Error"/>, or a child process sharing the console.
+    /// Reads the actual cursor position from the console after output that bypassed this class. Works only on Windows.
     /// </summary>
     /// <returns>
-    /// <see langword="true"/> if the position was read; <see langword="false"/> if it cannot be read,
-    /// in which case the tracked position is unchanged.
+    /// <see langword="true"/> if the position was read; <see langword="false"/> on Unix or if standard output is redirected.
+    /// The tracked position is then unchanged.
     /// </returns>
     /// <remarks>
-    /// The position is read only on Windows, when standard output is a console. On Unix, reading it requires a terminal query
-    /// whose reply would compete with key input, so this method returns <see langword="false"/>.<br/>
-    /// Afterwards, <see cref="CursorLeft"/> tells whether the output left the cursor in the middle of a line.
-    /// If a read is pending and the cursor has moved, its prompt and input are redrawn below that output.<br/>
-    /// A new read synchronizes in the same way before drawing its prompt, which then starts at the beginning of a line.
+    /// <para>
+    /// Output bypasses this class if it is written by a child process that shares the console, to <see cref="Console.Error"/>,
+    /// to a stream from <see cref="Console.OpenStandardOutput()"/>, or to <see cref="UnderlyingTextWriter"/>.
+    /// Call this method after such output and before writing with this class.
+    /// <see cref="CursorLeft"/> then tells whether the output ended in the middle of a line.
+    /// </para>
+    /// <para>
+    /// A read that starts while no other read is pending does this by itself.
+    /// If a read is pending and the cursor has moved, its prompt and input are displayed again below the output.
+    /// </para>
     /// </remarks>
+    /// <example>
+    /// <code>
+    /// // After a child process that shares the console has exited:
+    /// if (simpleConsole.SynchronizeCursorPosition() &amp;&amp; SimpleConsole.CursorLeft > 0)
+    /// {
+    ///     simpleConsole.WriteLine();
+    /// }
+    /// </code>
+    /// </example>
     public bool SynchronizeCursorPosition()
     {
         using (this.EnterOutputScope())
@@ -328,13 +437,23 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     }
 
     /// <summary>
-    /// Queues a line of literal input text followed by one submission attempt.
+    /// Queues text that is entered and submitted as if it had been typed, for automation and tests.
     /// </summary>
-    /// <param name="text">The text to enqueue, or null to submit empty input.</param>
+    /// <param name="text">The text without a trailing newline. <see langword="null"/> or an empty string submits empty input.</param>
     /// <remarks>
-    /// Consumed only while the active read's input is empty; otherwise it remains queued.
-    /// Bypasses key hooks but still applies input limits, multiline rules, and <see cref="ReadLineOptions.SubmitHook"/>.
-    /// Embedded newlines are text, not separate Enter key events. Control characters are kept in the result but not displayed.
+    /// <para>
+    /// Queued texts are submitted one by one, in order. Each waits for a pending read whose input is empty, so it is never mixed with typed text.
+    /// It is entered before keys that are still waiting, including those from <see cref="EnqueueKey"/>.
+    /// </para>
+    /// <para>
+    /// A text cannot continue multiline input. Pass all lines as one text instead, separated by <c>\n</c>;
+    /// these newlines are part of the input and do not submit it.
+    /// </para>
+    /// <para>
+    /// The text does not pass through key hooks, but the other options apply, such as <see cref="ReadLineOptions.MaxInputLength"/>,
+    /// <see cref="ReadLineOptions.AllowEmptyInput"/>, and <see cref="ReadLineOptions.SubmitHook"/>.
+    /// Control characters are returned but not displayed.
+    /// </para>
     /// </remarks>
     public void EnqueueLine(string? text)
     {
@@ -342,237 +461,271 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
     }
 
     /// <summary>
-    /// Queues a key for processing through the global and active read's key hooks.
+    /// Queues a key that is processed as if it had been pressed in the terminal, for automation and tests.
     /// </summary>
-    /// <param name="keyInfo">The key code, character, and modifiers to enqueue.</param>
-    /// <remarks>Keys processed while idle follow <see cref="BufferKeyInputWhileIdle"/>.</remarks>
+    /// <param name="keyInfo">
+    /// The key. Its <see cref="ConsoleKeyInfo.KeyChar"/> is entered as text, unless it is <c>\0</c>, the key is Enter, Backspace, Escape,
+    /// or Tab, or either Control or Alt is pressed. Both together (AltGr) enter text.
+    /// </param>
+    /// <remarks>
+    /// The key passes through <see cref="KeyInputHook"/> and <see cref="ReadLineOptions.KeyInputHook"/>.
+    /// If no read is pending, <see cref="BufferKeyInputWhileIdle"/> determines whether it is kept.
+    /// To enter whole lines, use <see cref="EnqueueLine"/>. Waiting texts are entered before waiting keys, regardless of the order of the calls.
+    /// </remarks>
+    /// <example>
+    /// <code>
+    /// simpleConsole.EnqueueKey(new ConsoleKeyInfo('a', ConsoleKey.A, shift: false, alt: false, control: false));
+    /// simpleConsole.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, shift: false, alt: false, control: false));
+    /// </code>
+    /// </example>
     public void EnqueueKey(ConsoleKeyInfo keyInfo)
     {
         this.concurrentKeyQueue.Enqueue(keyInfo);
     }
 
+    /// <summary>
+    /// Reads input using <see cref="DefaultReadLineOptions"/>. See <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/>.
+    /// </summary>
+    /// <param name="cancellationToken">The token that cancels this read.</param>
+    /// <returns>A task that returns the result.</returns>
     Task<InputResult> IConsoleService.ReadLineAsync(CancellationToken cancellationToken)
         => this.ReadLineAsync(default, cancellationToken);
 
     #region Write
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a Boolean value (<c>True</c> or <c>False</c>) without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(bool value, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan(value.ToString(), false, color);
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a Boolean value (<c>True</c> or <c>False</c>) followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(bool value, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan(value.ToString(), true, color);
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a character without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(char value, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan([value], false, color);
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a character followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(char value, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan([value], true, color);
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(decimal value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(decimal value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(double value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(double value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(float value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(float value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(int value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(int value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(uint value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(uint value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(long value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(long value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes a value, ending the output line if a read is pending.
+    /// Writes a number without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void Write(ulong value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, false, color);
     }
 
     /// <summary>
-    /// Writes the text representation of the specified value to the console, followed by a newline.
+    /// Writes a number followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
     /// <param name="value">The value to write.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
     public void WriteLine(ulong value, ConsoleColor color = ConsoleHelper.DefaultColor)
     {
         this.WriteFormatted(value, true, color);
     }
 
     /// <summary>
-    /// Writes the specified text to the console without a newline.<br/>
-    /// Note that while <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/> is waiting for input,<br/>
-    /// a newline is appended so that the text does not overlap the input line.
+    /// Writes text without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
-    /// <param name="message">The text to write. If empty, nothing is written.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="message">
+    /// The text, which may contain newlines and color escape sequences. An empty span writes nothing.
+    /// </param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
+    /// <remarks>
+    /// While a read is pending, every call ends its line, so write a complete line with a single call.
+    /// Otherwise, later output continues on the same line, and <c>\r</c> returns to its beginning, for example to update a progress display.
+    /// </remarks>
     public void Write(ReadOnlySpan<char> message = default, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan(message, false, color);
 
     /// <summary>
-    /// Writes the specified text to the console followed by a newline.<br/>
-    /// If a <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/> operation is in progress,<br/>
-    /// the text is written above the prompt and the input line is redrawn.
+    /// Writes text followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
-    /// <param name="message">The text to write. If empty, only a newline is written.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="message">
+    /// The text, which may contain newlines and color escape sequences. An empty span writes only a newline.
+    /// </param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
+    /// <remarks>The newline is added even if the text already ends with one.</remarks>
     public void WriteLine(ReadOnlySpan<char> message, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan(message, true, color);
 
     /// <summary>
-    /// Writes the specified text to the console without a newline.<br/>
-    /// Note that while <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/> is waiting for input,<br/>
-    /// a newline is appended so that the text does not overlap the input line.
+    /// Writes text without a newline. While a read is pending, it appears on its own line above the prompt.
     /// </summary>
-    /// <param name="message">The text to write. If <see langword="null"/> or empty, nothing is written.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="message">
+    /// The text, which may contain newlines and color escape sequences. <see langword="null"/> or an empty string writes nothing.
+    /// </param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
+    /// <remarks>
+    /// While a read is pending, every call ends its line, so write a complete line with a single call.
+    /// Otherwise, later output continues on the same line, and <c>\r</c> returns to its beginning, for example to update a progress display.
+    /// </remarks>
     public void Write(string? message, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan(message, false, color);
 
     /// <summary>
-    /// Writes the specified text to the console followed by a newline.<br/>
-    /// If a <see cref="ReadLineAsync(ReadLineOptions?, CancellationToken)"/> operation is in progress,<br/>
-    /// the text is written above the prompt and the input line is redrawn.
+    /// Writes text followed by a newline. While a read is pending, it appears above the prompt.
     /// </summary>
-    /// <param name="message">The text to write. If <see langword="null"/> or empty, only a newline is written.</param>
-    /// <param name="color">The foreground color. Omit to leave the color unchanged.</param>
+    /// <param name="message">
+    /// The text, which may contain newlines and color escape sequences. <see langword="null"/> or an empty string writes only a newline.
+    /// </param>
+    /// <param name="color">The text color. Omit it to keep the current color.</param>
+    /// <remarks>The newline is added even if the text already ends with one.</remarks>
     public void WriteLine(string? message = null, ConsoleColor color = ConsoleHelper.DefaultColor)
         => this.WriteSpan(message, true, color);
 
     /// <summary>
-    /// Gets the options snapshot of the read currently accepting input, if any.
+    /// Gets the options of the read that currently receives input.
     /// </summary>
-    /// <param name="options">The active read's options copy, or null if no read is pending.</param>
-    /// <returns><see langword="true"/> if a ReadLine operation is in progress; otherwise, <see langword="false"/>.</returns>
+    /// <param name="options">
+    /// When this method returns, a copy of the options passed to the read, or <see langword="null"/> if no read is pending.
+    /// </param>
+    /// <returns><see langword="true"/> if a read is pending; otherwise, <see langword="false"/>.</returns>
+    /// <remarks>
+    /// Tells, for example, which <see cref="ReadLineOptions.Prompt"/> is waiting for input.
+    /// The copy is equal to the original, but it is another object, so passing it to a read starts a nested read.
+    /// </remarks>
     public bool TryGetCurrentReadLineOptions([MaybeNullWhen(false)] out ReadLineOptions options)
     {
         using (this.syncObject.EnterScope())
@@ -592,6 +745,12 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
 
     #endregion
 
+    /// <summary>
+    /// Waits for a key with <see cref="Console.ReadKey(bool)"/>. Prefer a key hook, because this method competes with pending reads for keys,
+    /// and does not receive keys from <see cref="EnqueueKey"/>.
+    /// </summary>
+    /// <param name="intercept"><see langword="true"/> to not display the key.</param>
+    /// <returns>The key, or the default value if it cannot be read.</returns>
     ConsoleKeyInfo IConsoleService.ReadKey(bool intercept)
     {// Reads a key directly from the console, blocking until one is pressed.
      // Note that it bypasses the input queue of SimpleConsole, so it competes with a ReadLine operation in progress.
@@ -605,6 +764,9 @@ public partial class SimpleConsole : IConsoleService // , IDisposable
         }
     }
 
+    /// <summary>
+    /// Gets a value indicating whether <see cref="Console.KeyAvailable"/> reports a key. <see langword="false"/> if it cannot be determined.
+    /// </summary>
     bool IConsoleService.KeyAvailable
     {
         get

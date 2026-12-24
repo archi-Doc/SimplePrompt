@@ -2,186 +2,244 @@
 
 ![NuGet](https://img.shields.io/nuget/v/SimplePrompt) ![Build and Test](https://github.com/archi-Doc/SimplePrompt/actions/workflows/test.yml/badge.svg)
 
-A .NET console library for editable prompts, multiline input, and output above an active prompt.
+SimplePrompt is a .NET 11 library for interactive console input. It reads lines with editing, custom prompts, and validation. Any thread can write to the console while a line is being typed: the output appears above the prompt, and the typed text stays intact.
 
-- Line editing with custom prompts, input limits, and masking.
-- Background output that preserves the prompt and text being edited.
-- Input validation, key hooks, nested reads, and programmatic input.
-- CJK display widths, surrogate-pair editing, and NativeAOT support.
+```text
+Background task completed.
+Command> text being typed
+```
+
+- **Line editing**: custom prompts, length limits, masked input, and multiline input.
+- **Output while reading**: from any thread, including `Console.WriteLine()`.
+- **Hooks**: validate or transform submitted text, and intercept keys.
+- **Control**: nested reads, queued input for automation and tests, cancellation, and shutdown.
+- **Unicode**: display widths of CJK characters and emoji, and editing of surrogate pairs.
+- **NativeAOT**: supported.
 
 ## Contents
 
-- [Requirements](#requirements)
 - [Quick Start](#quick-start)
-- [Console Integration](#console-integration)
-- [ReadLineOptions](#readlineoptions)
-- [Key Bindings](#key-bindings)
 - [Features](#features)
-  - [Output While Reading](#output-while-reading)
-  - [Multiline Input](#multiline-input)
-  - [Masked Input](#masked-input)
-  - [Input Hooks](#input-hooks)
-  - [Nested Reads](#nested-reads)
-  - [Queued Input](#queued-input)
-  - [Cancellation and Shutdown](#cancellation-and-shutdown)
-  - [Screen and Cursor](#screen-and-cursor)
-- [SimpleConsole Members](#simpleconsole-members)
-- [NativeAOT](#nativeaot)
-- [Testing and Coverage](#testing-and-coverage)
-- [Performance](#performance)
-- [Repository Projects](#repository-projects)
-
-## Requirements
-
-SimplePrompt targets **.NET 11**. Use the .NET 11 SDK (11.0.100 or later) to build this repository.
-
-Interactive input requires a terminal that supports ANSI/VT cursor control, such as Windows Terminal or a Linux/macOS terminal. SimplePrompt enables this support in Windows console windows, where it is off by default. On Unix, SimplePrompt reads terminal input directly and decodes key sequences.
+  - [Read options](#read-options)
+  - [Editing keys](#editing-keys)
+  - [Output](#output)
+  - [Validation](#validation)
+  - [Key hooks](#key-hooks)
+  - [Multiline input](#multiline-input)
+  - [Nested reads](#nested-reads)
+  - [Queued input and tests](#queued-input-and-tests)
+  - [Cancellation and shutdown](#cancellation-and-shutdown)
+  - [Screen and cursor](#screen-and-cursor)
+  - [System.Console and IConsoleService](#systemconsole-and-iconsoleservice)
+- [API Summary](#api-summary)
+- [Notes](#notes)
+- [Other Information](#other-information)
 
 ## Quick Start
 
-Add the package to a console application:
+Add the package to a .NET 11 console application:
 
 ```sh
 dotnet add package SimplePrompt
 ```
 
 ```csharp
-using Arc.Unit;
+using Arc.Unit; // InputResult and InputResultKind
 using SimplePrompt;
 
-var simpleConsole = SimpleConsole.Instance;
-simpleConsole.DefaultReadLineOptions = ReadLineOptions.SingleLine with
+var simpleConsole = SimpleConsole.Instance; // The only instance. It also takes over Console.Out and Console.In.
+var options = ReadLineOptions.SingleLine with
 {
     Prompt = "Command> ",
     CancelOnEscape = true,
 };
 
-simpleConsole.WriteLine("Enter a command, press Escape to cancel, or type exit.");
+simpleConsole.WriteLine("Enter a command, or exit to quit.");
 while (true)
 {
-    var result = await simpleConsole.ReadLineAsync();
+    var result = await simpleConsole.ReadLineAsync(options);
     if (result.Kind == InputResultKind.Terminated)
-    {
+    {// Input was shut down.
         break;
     }
-
-    if (result.Kind == InputResultKind.Canceled)
-    {
+    else if (result.Kind == InputResultKind.Canceled)
+    {// Escape was pressed.
         simpleConsole.WriteLine("Canceled.");
         continue;
     }
-
-    if (string.Equals(result.Text, "exit", StringComparison.OrdinalIgnoreCase))
+    else if (result.Text == "exit")
     {
         break;
     }
 
-    simpleConsole.WriteLine($"Command: {result.Text}");
+    simpleConsole.WriteLine($"Command: {result.Text}", ConsoleColor.Green);
 }
 ```
 
-`ReadLineAsync()` returns `Task<InputResult>`. `InputResult` is provided by `Arc.Unit`:
+`ReadLineAsync()` returns an `InputResult`, which is defined in the dependency `Arc.Unit`:
 
-| Member | Meaning |
+| `Kind` | `Text` | Meaning |
+| --- | --- | --- |
+| `Success` | The input | Enter submitted the input. |
+| `Canceled` | Empty | The token, Escape, or a key hook canceled the read. No exception is thrown. |
+| `Terminated` | Empty | Input was shut down. Leave input loops, because every later read returns this immediately. |
+
+`IsSuccess`, `IsCanceled`, and `IsTerminated` are shortcuts for testing `Kind`. SimplePrompt never returns `InputResultKind.No`, not even for a yes/no question.
+
+### Common tasks
+
+| Task | Use |
 | --- | --- |
-| `Text` | Submitted text on success; empty for cancellation or termination. |
-| `Kind` | `Success`, `Canceled`, or `Terminated`. |
-| `IsSuccess` / `IsCanceled` / `IsTerminated` | Shortcuts for testing `Kind`. |
+| Read one line | `ReadLineAsync(ReadLineOptions.SingleLine with { Prompt = "Name> " })` |
+| Ask a yes/no question | `ReadLineOptions.YesNo`; see [Validation](#validation) |
+| Read a password | `MaskingCharacter = '*'` |
+| Validate or transform input | `SubmitHook = text => int.TryParse(text, out _) ? text : null` |
+| Accept an empty line | `AllowEmptyInput = true` |
+| Read several lines as one input | [Multiline input](#multiline-input) |
+| Wait for a single key | [Key hooks](#key-hooks) |
+| Cancel with Escape or after a timeout | `CancelOnEscape = true`, or a `CancellationToken` |
+| Shut down input on Ctrl+C | `ExecutionGroup`; see [Cancellation and shutdown](#cancellation-and-shutdown) |
+| Write while a read is pending | `WriteLine()` or `Console.WriteLine()` from any thread |
+| Enter text from code, or test without a terminal | `EnqueueLine()` and `EnqueueKey()`; see [Queued input and tests](#queued-input-and-tests) |
 
-The following examples assume `simpleConsole = SimpleConsole.Instance` and `using SimplePrompt;`.
+Some `Console` members must not be used together with SimplePrompt; see [Notes](#notes).
 
-## Console Integration
+The examples below assume `using Arc.Unit;`, `using SimplePrompt;`, and `var simpleConsole = SimpleConsole.Instance;`.
 
-Accessing `SimpleConsole.Instance` initializes the singleton once, attempts to select UTF-8 output, and replaces `Console.Out` and `Console.In`.
+## Features
 
-- `Console.Write()`, `Console.WriteLine()`, and writes through `Console.Out` use SimplePrompt's output handling. They can be called from any thread while a read is pending.
-- Synchronous `Console.ReadLine()` and `Console.In.ReadLine()` use single-line input with no prompt, a 1024-code-unit limit, and empty input allowed. They use their own options, independently of `DefaultReadLineOptions`.
-- These synchronous reads return null after worker termination, allowing normal end-of-input loops to stop.
-- The installed reader only overrides synchronous `ReadLine`; it does not forward general character or block reads to the original reader.
-- `Console.Error`, `Console.ReadKey()`, and `Console.KeyAvailable` keep their original behavior. Direct key reads do not consume queued input and may compete with SimplePrompt's input worker.
+### Read options
 
-`SimpleConsole` implements `Arc.Unit.IConsoleService`. Its interface `ReadLineAsync(cancellationToken)` uses `DefaultReadLineOptions`; interface `ReadKey` and `KeyAvailable` call the corresponding `Console` APIs directly.
+`ReadLineOptions` is an immutable record. Derive your options from a preset with a `with` expression. Pass them to `ReadLineAsync()`, or assign them to `simpleConsole.DefaultReadLineOptions`, which is used by reads without options.
 
-Rendered output goes to standard output, including when it is redirected, or to the writer that the application installed with `Console.SetOut()` before initialization. Cursor escape sequences can still appear in redirected output. Reading a file or pipe through redirected stdin is not supported by `SimpleConsole.ReadLineAsync()`; preserve the original `Console.In` before initialization if your application needs to read it.
+| Preset | Settings |
+| --- | --- |
+| `SingleLine` | One line of up to 1024 UTF-16 code units. Suits ordinary prompts. |
+| `Multiline` | The same as `new ReadLineOptions()`. Allows multiline input with `"""`. |
+| `YesNo` | One line of up to 3 characters, including white space, that accepts only y, yes, n, or no, ignoring case. |
 
-## ReadLineOptions
+All other settings of the presets have the default values:
 
-`ReadLineOptions` is an immutable record. Use `with` to customize a preset, then pass it to `ReadLineAsync(options)` or assign it to `DefaultReadLineOptions`.
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `Prompt` | `"> "` | Text before the input. May contain newlines, tabs, and escape sequences such as colors; the input follows the last line. |
+| `ContinuationPrompt` | `"# "` | Text before the second and later lines of multiline input. |
+| `InputColor` | `ConsoleColor.Yellow` | Color of the input. `ConsoleHelper.DefaultColor` uses the terminal's color. |
+| `MaskingCharacter` | `'\0'` (off) | Character displayed instead of the input, such as `'*'`. The result contains the actual input. |
+| `MaxInputLength` | `65536` | Limit in UTF-16 code units, counting each line break as one. Characters beyond it are ignored. |
+| `AllowEmptyInput` | `false` | Whether Enter submits empty input. Otherwise, Enter is ignored while the input is empty. White space is not empty. |
+| `CancelOnEscape` | `false` | Whether Escape cancels the read. |
+| `MultilineDelimiter` | `"""` (three double quotes) | Starts and ends multiline input. `null` disables it. |
+| `LineContinuationCharacter` | `'\0'` (off) | At the end of a line, continues the input on the next line. |
+| `KeyInputHook` | `null` | Receives each key before it is processed. See [Key hooks](#key-hooks). |
+| `SubmitHook` | `null` | Accepts, replaces, or rejects the submitted text. See [Validation](#validation). |
+
+### Editing keys
+
+| Key | Action |
+| --- | --- |
+| Enter | Submits the input, or starts the next line of multiline input. |
+| Escape | Cancels the read if `CancelOnEscape` is set. |
+| Left / Right, Home / End | Moves the cursor by one character, or to the start or end of the line. |
+| Up / Down | Moves between the rows and lines of multiline input. |
+| Backspace / Delete | Deletes the character before or at the cursor. In multiline input, also removes an empty line. |
+| Ctrl+U | Clears the current line. |
+
+Keys pressed while no read is pending are kept for the next read. Set `simpleConsole.BufferKeyInputWhileIdle = false` at startup to discard them. A pasted newline acts as Enter, so the remaining pasted lines go to the following reads.
+
+### Output
+
+`Write()` and `WriteLine()` accept strings, `ReadOnlySpan<char>`, `bool`, `char`, and numbers, with an optional text color. Output through `Console.Out` is handled in the same way.
+
+```csharp
+var read = simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine with { Prompt = "Command> " });
+simpleConsole.WriteLine("Background task completed.", ConsoleColor.Green); // Appears above the prompt.
+Console.WriteLine("Output through Console works, too.");
+var result = await read;
+```
+
+- **While a read is pending**, every call ends its line, even `Write()`. Build the complete line first, and write it with a single call.
+- **While no read is pending**, `Write()` leaves the cursor after the text. A carriage return moves it back to the beginning of the line, so `Write($"{percent}%\r")` updates a progress display in place.
+- `WriteLine()` adds a newline even if the text already ends with one.
+- Text may contain color escape sequences. `simpleConsole.EnableColor = false` disables `InputColor` and the `color` arguments, but does not remove sequences from your text.
+
+### Validation
+
+`SubmitHook` receives the submitted text and returns the text to accept, or `null` to reject it. After a rejection, the prompt appears again with empty input, below the rejected line. A message written by the hook appears above that line.
 
 ```csharp
 var options = ReadLineOptions.SingleLine with
 {
-    Prompt = "Name> ",
-    MaxInputLength = 32,
+    Prompt = "Port> ",
+    SubmitHook = text =>
+    {
+        if (ushort.TryParse(text, out _))
+        {
+            return text; // Accept the text. Return another string to replace it.
+        }
+
+        simpleConsole.WriteLine("Enter a number from 0 to 65535.", ConsoleColor.Red);
+        return null; // Reject the text and prompt again.
+    },
 };
 var result = await simpleConsole.ReadLineAsync(options);
 ```
 
-These defaults apply to `new ReadLineOptions()`:
-
-| Property | Default | Meaning |
-| --- | --- | --- |
-| `Prompt` | `"> "` | Input prompt. May contain newlines, tabs, and escape sequences such as colors; input starts on its last line. |
-| `InputColor` | `ConsoleColor.Yellow` | Input text color. |
-| `MaxInputLength` | `65536` | Input limit in UTF-16 code units; excess input is discarded. |
-| `AllowEmptyInput` | `false` | Allows Enter to submit input with no characters. Blank lines within nonempty multiline input are allowed regardless. |
-| `CancelOnEscape` | `false` | Cancels the read when Escape is processed. |
-| `MaskingCharacter` | `'\0'` | Display mask; zero disables masking. Does not change the result text. |
-| `MultilineDelimiter` | `"""` (three double quotes) | Delimiter for multiline mode. Null or empty disables delimiter mode only. |
-| `ContinuationPrompt` | `"# "` | Prompt for subsequent input lines in delimiter or continuation mode. |
-| `LineContinuationCharacter` | `'\0'` | Trailing character that continues input onto the next line; zero disables continuation. |
-| `KeyInputHook` | `null` | Per-read key interception. See [Input Hooks](#input-hooks). |
-| `SubmitHook` | `null` | Submission validation or transformation. See [Input Hooks](#input-hooks). |
-
-`MaxInputLength` excludes prompts, counts a surrogate pair as two code units, and counts each separator between input lines as one. Excess input is truncated without splitting a surrogate pair; nonpositive limits accept no characters. This also applies to continuation lines whose separators are removed from the final result. Text returned by `SubmitHook` is not subject to this limit.
-
-| Preset | Settings |
-| --- | --- |
-| `SingleLine` | Multiline modes disabled, limit 1024, empty input rejected. |
-| `Multiline` | Default options, including the `"""` delimiter. |
-| `YesNo` | Single-line input, limit 3 including whitespace, accepting y/yes/n/no after trimming and ignoring case. Returns accepted text unchanged; invalid input prompts again. |
-
-## Key Bindings
-
-| Key | Action |
-| --- | --- |
-| Enter | Submits input or continues multiline input. |
-| Escape | Cancels the read when `CancelOnEscape` is enabled. |
-| Backspace | Deletes the preceding character; removes an empty input line when it is not the first. |
-| Delete | Deletes the character at the cursor; removes an empty input line when it is neither the first nor the last. |
-| Home / End | Moves to the start / end of the current logical input line. |
-| Left / Right | Moves by one character, keeping surrogate pairs together. |
-| Up / Down | Moves between displayed rows and input lines in multiline mode. |
-| Ctrl+U | Clears the current input line. |
-
-Tab, Insert, and command history are not implemented. Editing preserves surrogate pairs but does not treat every Unicode grapheme cluster as a single unit: combining marks and variation selectors are displayed with the preceding character but edited separately. Rendered widths also depend on the terminal.
-
-On Unix, a standalone Escape waits about 100 milliseconds to distinguish it from a terminal key sequence, plus the usual input polling delay.
-
-## Features
-
-### Output While Reading
-
-While a read is pending, output from any thread is placed above the prompt, then the prompt, input, and caret are restored.
+The hook is not called for empty input unless `AllowEmptyInput` is set. To offer a default value, combine both:
 
 ```csharp
-simpleConsole.WriteLine("Background task completed.", ConsoleColor.Green);
-Console.Out.WriteLine("Output through Console.Out works too.");
+var options = ReadLineOptions.SingleLine with
+{
+    Prompt = "Host (localhost)> ",
+    AllowEmptyInput = true,
+    SubmitHook = text => text.Length == 0 ? "localhost" : text,
+};
+var result = await simpleConsole.ReadLineAsync(options);
 ```
 
-During a pending read, a nonempty `Write()` also ends the output line before redrawing the prompt. Without a pending read, `Write()` does not append a newline. Numeric overloads use the underlying writer's format provider.
+`YesNo` uses such a hook. Both answers return `Success` with the text as typed, so check the text instead of `IsNo`:
 
-`WriteLine()` always appends a newline, including when its argument already ends in `\n`. Calling `Write("text")` followed by `WriteLine()` preserves the text. `Console.Out` also accepts `StringBuilder`, `Rune`, and formatted objects. The halves of a surrogate pair written one after the other are joined.
+```csharp
+var result = await simpleConsole.ReadLineAsync(ReadLineOptions.YesNo with { Prompt = "Continue? [y/n] " });
+var yes = result.Text.Trim().StartsWith("y", StringComparison.OrdinalIgnoreCase);
+```
 
-Carriage returns, backspaces, and tabs keep their usual effect, so progress displays such as `Write("50%\r")` and spinners work while no read is pending. Each output replaces what its row displayed before.
+### Key hooks
 
-Omit the color argument to leave the output color unchanged. `EnableColor = false` suppresses SimplePrompt-generated color sequences, but does not strip caller-supplied ANSI sequences or disable cursor control. Direct writes to `UnderlyingTextWriter` bypass prompt redrawing and cursor tracking.
+Each key is processed in this order:
 
-On Unix, .NET locks `Console.Out` during every write to the console, and so does SimplePrompt. Do not wait for input while holding that lock, as in `lock (Console.Out) { Console.ReadLine(); }`; the read would never complete.
+1. `SimpleConsole.KeyInputHook`, the global hook. It also receives keys while no read is pending.
+2. `CancelOnEscape`.
+3. `ReadLineOptions.KeyInputHook`, the hook of the read. Enter arrives without modifiers.
+4. Editing.
 
-### Multiline Input
+| Result | Meaning |
+| --- | --- |
+| `KeyInputHookResult.NotHandled` | Process the key as usual. To replace the key, assign another `ConsoleKeyInfo` to the `ref` parameter. |
+| `KeyInputHookResult.Handled` | Discard the key. |
+| `KeyInputHookResult.Cancel` | Hook of the read: cancel the read. Global hook: only discard the key. |
 
-On Enter, an odd number of `MultilineDelimiter` occurrences on the first input line starts delimiter mode. An odd count on a later line ends it. Lines are joined with `\n`, preserving delimiters and blank lines.
+This example waits for a single key. Use it instead of `Console.ReadKey()`:
+
+```csharp
+ConsoleKeyInfo pressed = default;
+var options = ReadLineOptions.SingleLine with
+{
+    Prompt = "Press any key to continue...",
+    KeyInputHook = (ref ConsoleKeyInfo keyInfo) =>
+    {
+        pressed = keyInfo;
+        return KeyInputHookResult.Cancel; // The read returns InputResultKind.Canceled.
+    },
+};
+await simpleConsole.ReadLineAsync(options);
+```
+
+Check `KeyChar` for characters, and `Key` for other keys such as F1. On Unix, `Key` is not set for many symbols.
+
+### Multiline input
+
+With `MultilineDelimiter`, a first line that contains the delimiter an odd number of times starts multiline input. A later line that also contains it an odd number of times submits the input. The lines are joined with `\n`, and the delimiters are kept.
 
 ```text
 > """
@@ -189,238 +247,263 @@ On Enter, an odd number of `MultilineDelimiter` occurrences on the first input l
 # second line"""
 ```
 
-The result is `"""\nfirst line\nsecond line"""`.
+```csharp
+var result = await simpleConsole.ReadLineAsync(ReadLineOptions.Multiline);
+// For the input above, result.Text is "\"\"\"\nfirst line\nsecond line\"\"\"".
+```
 
-Alternatively, configure a continuation character:
+With `LineContinuationCharacter`, every line that ends with the character continues on the next line. The lines are joined without newlines, and the characters are removed. Here, entering `abc\` and `def` returns `abcdef`:
 
 ```csharp
-var options = ReadLineOptions.SingleLine with
-{
-    LineContinuationCharacter = '\\',
-};
+var options = ReadLineOptions.SingleLine with { LineContinuationCharacter = '\\' };
 var result = await simpleConsole.ReadLineAsync(options);
 ```
 
-```text
-> abc\
-# def
-```
+Use one of the two at a time. `SingleLine` already disables the delimiter.
 
-The result is `abcdef`: continuation lines are joined without newlines, removing trailing continuation markers from nonfinal lines. A line without the marker completes the input. Starting from `SingleLine` keeps delimiter mode disabled.
+### Nested reads
 
-### Masked Input
-
-Use a printable, single-column masking character:
+A read can start while another one is pending, for example to ask a question from a background task. The newest read receives the input. When it completes, the previous prompt and its text appear again.
 
 ```csharp
-var options = ReadLineOptions.SingleLine with
-{
-    Prompt = "Password> ",
-    MaskingCharacter = '*',
-};
-var result = await simpleConsole.ReadLineAsync(options);
+var command = simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine with { Prompt = "Command> " });
+var answer = await simpleConsole.ReadLineAsync(ReadLineOptions.YesNo with { Prompt = "Overwrite? [y/n] " });
+var result = await command;
 ```
 
-Masking preserves input display width, so a wide character can produce multiple mask characters. `result.Text` contains the actual input.
-
-### Input Hooks
-
-`SimpleConsole.KeyInputHook` processes terminal keys and `EnqueueKey()` events before the per-read hook, including while idle. It may rewrite the key through its `ref` parameter. Both `Handled` and `Cancel` discard the key at this global level without canceling a read.
-
-`ReadLineOptions.KeyInputHook` runs after the global hook, key normalization, and the `CancelOnEscape` check. It can return `NotHandled` to continue, `Handled` to discard the key, or `Cancel` to cancel the read:
+Every pending read needs an options object of its own. If a pending read already uses the object, `ReadLineAsync()` returns the task of that read instead of starting another one:
 
 ```csharp
-var options = ReadLineOptions.SingleLine with
-{
-    KeyInputHook = (ref ConsoleKeyInfo keyInfo) =>
-        keyInfo.Key == ConsoleKey.F1
-            ? KeyInputHookResult.Cancel
-            : KeyInputHookResult.NotHandled,
-};
-var result = await simpleConsole.ReadLineAsync(options);
+var first = simpleConsole.ReadLineAsync();
+var same = simpleConsole.ReadLineAsync(); // The task of the first read, because both use DefaultReadLineOptions.
+var nested = simpleConsole.ReadLineAsync(simpleConsole.DefaultReadLineOptions with { }); // A copy starts a nested read.
 ```
 
-With `CancelOnEscape` enabled, Escape cancels before the per-read hook runs; the global hook can still intercept it. Text queued with `EnqueueLine()` bypasses both key hooks.
+### Queued input and tests
 
-`SubmitHook` receives submitted text after multiline processing, input limits, and the empty-input check. Return a string to accept or transform it, or null to start fresh input below the rejected submission:
-
-```csharp
-var options = ReadLineOptions.SingleLine with
-{
-    SubmitHook = text => int.TryParse(text, out _) ? text : null,
-};
-var result = await simpleConsole.ReadLineAsync(options);
-```
-
-The transformed text is not checked again for length or emptiness. Hooks run synchronously on the input worker; keep them short and do not block waiting for another read. A thrown exception faults the read whose hook is running; a global hook exception faults the active read, if any.
-
-### Nested Reads
-
-A new read can start while another is pending. The latest read receives input, and the earlier read resumes when it completes:
-
-```csharp
-var outer = simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine with { Prompt = "Outer> " });
-var inner = simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine with { Prompt = "Inner> " });
-
-var innerResult = await inner;
-var outerResult = await outer;
-```
-
-After checking termination and cancellation, passing the same options object as an existing read returns that read's task. It retains the original cancellation token. Distinct options objects can create nested reads even when their values are equal. Omitting options uses the current `DefaultReadLineOptions` object.
-
-Each new read takes a shallow copy of its options; hook delegates and their captured state are shared. `TryGetCurrentReadLineOptions(out var options)` returns that active snapshot, or false with null when no read is pending.
-
-A per-read key hook may start a nested read; remaining keys go to that read. If the hook returns `NotHandled`, the triggering key, including any rewrite, also reaches the new read's key hook. The global hook is not repeated. Return `Handled` to consume the triggering key.
-
-### Queued Input
-
-`EnqueueLine()` queues literal text followed by one submission attempt. It is consumed only when the active read's input is empty; otherwise it remains queued. Input limits, multiline rules, and `SubmitHook` still apply.
+`EnqueueLine()` enters and submits text, and `EnqueueKey()` presses a key. Both can be called before or during a read, and do not need a terminal.
 
 ```csharp
 simpleConsole.EnqueueLine("example");
-var result = await simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine);
+var result = await simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine); // "example"
 ```
-
-Null or empty text attempts an empty submission. Embedded newlines are literal text, not separate Enter events. Control characters are kept in the result but not displayed. Use `EnqueueKey()` for editing keys or an Enter event; these pass through the key hooks:
 
 ```csharp
-simpleConsole.EnqueueKey(new ConsoleKeyInfo('a', ConsoleKey.A, false, false, false));
-simpleConsole.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+simpleConsole.EnqueueKey(new ConsoleKeyInfo('a', ConsoleKey.A, shift: false, alt: false, control: false));
+simpleConsole.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, shift: false, alt: false, control: false));
 ```
 
-`BufferKeyInputWhileIdle` defaults to true and retains up to 32768 key events received while no read is pending. Excess keys are discarded. Setting it to false discards keys processed while idle. This setting does not affect queued text.
+- Texts are submitted in order. Each waits for a read whose input is empty, so it never mixes with typed text.
+- Waiting texts are entered before waiting keys, regardless of the order of the calls.
+- For multiline input, queue all lines as one text, such as `"\"\"\"\nfirst\nsecond\"\"\""`. Newlines in the text do not submit it.
+- Texts skip the key hooks. `MaxInputLength`, `AllowEmptyInput`, and `SubmitHook` still apply.
 
-Larger key bursts during an active read are processed over multiple polls. Accepted text remains subject to `MaxInputLength`.
+To test a program without a terminal, queue its input, and capture its output:
 
-### Cancellation and Shutdown
+```csharp
+var output = new StringWriter();
+Console.SetOut(output); // Before the first access to SimpleConsole.Instance.
+```
 
-A canceled token, Escape with `CancelOnEscape`, or `Cancel` from the per-read key hook completes the read with `InputResultKind.Canceled`. The returned task is not canceled and does not throw `OperationCanceledException` for these normal cancellation paths.
+- The output contains escape sequences and repeated prompts. Remove the sequences with the regular expression `\e\[[0-9;?]*[A-Za-z]`, and check whether the rest contains the expected messages.
+- Several threads write the output, so read it after the program has finished, or use a thread-safe writer.
+- `TryGetCurrentReadLineOptions()` tells which read is waiting for input, for example by its `Prompt`.
+- Tests in the same process share the instance. Do not run them in parallel, and terminate the `ExecutionGroup` only at the end.
+
+### Cancellation and shutdown
+
+A `CancellationToken` cancels one read. The prompt stays on the screen, and later output starts on the next line.
 
 ```csharp
 using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-var result = await simpleConsole.ReadLineAsync(
-    ReadLineOptions.SingleLine with { CancelOnEscape = true }, cts.Token);
+var result = await simpleConsole.ReadLineAsync(ReadLineOptions.SingleLine, cts.Token);
+if (result.IsCanceled)
+{
+    simpleConsole.WriteLine("No input within 30 seconds.");
+}
 ```
 
-Optionally assign an `Arc.Threading.ExecutionGroup` to `ExecutionGroup` to control the worker's lifetime. Termination is observed on the next input poll, normally within 10 milliseconds. It stops input polling and completes pending reads with `InputResultKind.Terminated`. This is permanent shutdown: subsequent reads also return `Terminated`, even if the group is replaced or cleared. With no group assigned, the worker runs until process exit.
+With `CancelOnEscape`, check `cts.IsCancellationRequested` to distinguish a timeout from Escape.
 
-Shutdown leaves the installed `Console.In` and `Console.Out` in place. Synchronous `Console.ReadLine()` returns null; output remains available.
-
-### Screen and Cursor
-
-`Clear(false)` erases the visible screen with an ANSI sequence. `Clear(true)` calls `Console.Clear()`. Both redraw active input; clearing terminal scrollback is not guaranteed.
-
-`CursorLeft`, `CursorTop`, and `GetCursorPosition()` return tracked zero-based coordinates. They do not query the terminal when read. `WindowWidth` and `WindowHeight` are refreshed periodically, with minimum values of 30 columns and 10 rows. Accessing these static members also initializes the singleton.
-
-After the window has been resized, the active prompt and input are drawn again at the new width. Input taller than the window displays its last rows; the others appear again when there is room.
-
-Output that bypasses SimplePrompt is not tracked: writes to `Console.OpenStandardOutput()`, `Console.Error`, or `UnderlyingTextWriter`, and child processes sharing the console. On Windows, each new read reads the console's cursor position before drawing its prompt, so the prompt starts at the beginning of a line and editing stays on the prompt row. To write after such output, call `SynchronizeCursorPosition()` first; `CursorLeft` then tells whether the output ended in the middle of a line:
+`ExecutionGroup` shuts down all input. When the group is terminated, pending and later reads return `Terminated`. This is permanent, but output still works. By default, Ctrl+C ends the process; this example shuts down input instead:
 
 ```csharp
-// After a child process that shares the console exits.
+using Arc.Threading; // ExecutionRoot
+
+var root = new ExecutionRoot();
+simpleConsole.ExecutionGroup = root;
+Console.CancelKeyPress += (_, e) =>
+{
+    e.Cancel = true; // Do not end the process.
+    root.RequestTermination();
+};
+```
+
+A pending read does not keep the process alive after `Main` has returned.
+
+### Screen and cursor
+
+- `Clear(false)` erases the visible screen, and `Clear(true)` calls `Console.Clear()`. Both display the prompt and input of a pending read again.
+- The static members `WindowWidth`, `WindowHeight`, `CursorLeft`, `CursorTop`, and `GetCursorPosition()` return tracked values without querying the terminal.
+- After the window has been resized, the prompt and input are displayed again. If they are taller than the window, the last rows are shown.
+
+Output of a child process, `Console.Error`, and `UnderlyingTextWriter` is not tracked. On Windows, a new read adjusts to the actual cursor position. To write after such output, call `SynchronizeCursorPosition()` first:
+
+```csharp
+// A child process that shares the console has exited.
 if (simpleConsole.SynchronizeCursorPosition() && SimpleConsole.CursorLeft > 0)
 {
-    simpleConsole.WriteLine();
+    simpleConsole.WriteLine(); // Its output ended in the middle of a line.
 }
-
-simpleConsole.WriteLine("Command cancelled.");
 ```
 
-`SynchronizeCursorPosition()` returns false and keeps the tracked position when standard output is redirected, and on Unix, where reading the position requires a terminal query whose reply would compete with key input. If a read is pending and the cursor has moved, its prompt and input are redrawn below the output.
+On Unix, or if output is redirected, `SynchronizeCursorPosition()` returns `false` and changes nothing.
 
-## SimpleConsole Members
+### System.Console and IConsoleService
 
-| Member | Purpose |
+The first access to `SimpleConsole.Instance` replaces `Console.Out` and `Console.In`, and sets the output encoding to UTF-8 if possible.
+
+| Member | Behavior |
 | --- | --- |
-| `Instance` | Lazily initialized singleton. |
-| `ReadLineAsync(options, cancellationToken)` | Starts or retrieves a pending read and returns `Task<InputResult>`. |
-| `Write(...)` / `WriteLine(...)` | Writes with optional foreground color; supports bool, char, decimal, double, float, int, uint, long, ulong, string, and `ReadOnlySpan<char>`. |
-| `Clear(clearScreenBuffer)` | Clears the screen and redraws active input. |
-| `EnqueueLine(text)` / `EnqueueKey(keyInfo)` | Queues a line to submit or a key event. |
-| `DefaultReadLineOptions` | Options for reads without explicit options. Initially a new `ReadLineOptions`. |
-| `KeyInputHook` | Global key interception. |
-| `EnableColor` | Enables library-generated color sequences; initially true. |
-| `BufferKeyInputWhileIdle` | Retains idle key input; initially true. |
-| `IsReadLineInProgress` | Reports whether any read is pending. |
-| `TryGetCurrentReadLineOptions(out options)` | Retrieves the active read's options snapshot. |
-| `UnderlyingTextWriter` | Output writer captured at initialization. |
-| `ExecutionGroup` | Optional worker lifetime control. |
-| `CursorLeft` / `CursorTop` / `GetCursorPosition()` | Static access to tracked cursor coordinates. |
-| `SynchronizeCursorPosition()` | Updates the tracked cursor from the console after output that bypassed SimplePrompt (Windows). |
-| `WindowWidth` / `WindowHeight` | Static access to cached window dimensions. |
+| `Console.Write()`, `Console.WriteLine()`, `Console.Out` | Handled like `Write()` and `WriteLine()`. |
+| `Console.ReadLine()` | Reads one line of up to 1024 UTF-16 code units without a prompt. May return an empty string. Returns `null` after shutdown. Blocks the calling thread, as does `Console.In.ReadLineAsync()`. |
+| `Console.Read()`, `Console.In.ReadToEnd()` | Report the end of input. |
+| `Console.ReadKey()`, `Console.KeyAvailable` | Not replaced. They compete with SimplePrompt for keys, so use a [key hook](#key-hooks). |
+| `Console.Error` | Not replaced and not tracked. See [Screen and cursor](#screen-and-cursor). |
 
-## NativeAOT
+`SimpleConsole` implements `Arc.Unit.IConsoleService`, so it can be injected. Its `ReadLineAsync()` uses `DefaultReadLineOptions`, and its `ReadKey()` and `KeyAvailable` call `Console` directly.
 
-SimplePrompt enables `IsAotCompatible` and the .NET trimming and AOT analyzers. Enable `<PublishAot>true</PublishAot>` in the consuming application's project, or pass the property when publishing:
+```csharp
+using Microsoft.Extensions.DependencyInjection;
 
-```sh
-dotnet publish QuickStart/QuickStart.csproj -c Release -r win-x64 -p:PublishAot=true
+var services = new ServiceCollection();
+services.AddSingleton<IConsoleService>(SimpleConsole.Instance);
 ```
 
-Publish on the target operating system, using a matching runtime identifier such as `win-x64`, `linux-x64`, or `osx-arm64`. Install the platform's [NativeAOT build prerequisites](https://learn.microsoft.com/dotnet/core/deploying/native-aot/#prerequisites).
+## API Summary
 
-`AotSmokeTest` analyzes the entire SimplePrompt assembly, treats trimming and AOT compiler warnings as errors, and exercises input, hooks, Unicode editing, cancellation, and redirected output in the native executable:
+All public types are in the namespace `SimplePrompt`. Every public member is listed here and has XML documentation; `SimplePrompt.xml` also describes internal members. The members of `SimpleConsole` can be called from any thread.
+
+| Member of `SimpleConsole` | Purpose |
+| --- | --- |
+| `static Instance` | The only instance. There is no public constructor, and nothing needs to be disposed. |
+| `Task<InputResult> ReadLineAsync(ReadLineOptions? options = null, CancellationToken cancellationToken = default)` | Reads input. `null` uses `DefaultReadLineOptions`. |
+| `Write(value, ConsoleColor color)`, `WriteLine(value, ConsoleColor color)` | Writes a `string`, `ReadOnlySpan<char>`, `bool`, `char`, `int`, `uint`, `long`, `ulong`, `float`, `double`, or `decimal`. `color` is optional. For other types, use an interpolated string. |
+| `ReadLineOptions DefaultReadLineOptions` | Options of reads without options. Initially `new ReadLineOptions()`, which allows multiline input. |
+| `KeyInputHook? KeyInputHook` | Global key hook. |
+| `EnqueueLine(string? text)`, `EnqueueKey(ConsoleKeyInfo keyInfo)` | Queues input. |
+| `bool BufferKeyInputWhileIdle` | Keeps keys pressed while no read is pending (up to 32768). Default: `true`. |
+| `bool EnableColor` | Applies `InputColor` and `color` arguments. Default: `true`. |
+| `ExecutionGroup? ExecutionGroup` | Shuts down input when it is terminated (`Arc.Threading`). |
+| `bool IsReadLineInProgress` | Whether a read is pending. |
+| `bool TryGetCurrentReadLineOptions(out ReadLineOptions options)` | Gets a copy of the options of the read that receives input. Returns `false` if no read is pending. |
+| `Clear(bool clearScreenBuffer)` | Clears the screen and keeps the prompt and input. |
+| `bool SynchronizeCursorPosition()` | Reads the actual cursor position (Windows). |
+| `TextWriter UnderlyingTextWriter` | The original `Console.Out`. Writes text unchanged. |
+| `static int CursorLeft`, `CursorTop`, `WindowWidth`, `WindowHeight` | Tracked cursor position (from 0) and window size (at least 30 × 10). |
+| `static (int Left, int Top) GetCursorPosition()` | Tracked cursor position. |
+
+The other public types are the record `ReadLineOptions` (see [Read options](#read-options)), the delegates `KeyInputHookResult KeyInputHook(ref ConsoleKeyInfo keyInfo)` and `string? SubmitHook(string text)`, and the enum `KeyInputHookResult`.
+
+## Notes
+
+**Console**
+
+- Access `SimpleConsole.Instance` at startup, before other code, such as a logger, stores `Console.Out`. Do not call `Console.SetOut()` or `Console.SetIn()` afterwards.
+- Use `Prompt` for labels. After `Console.Write("Name: ")`, a read starts on the next line.
+- Do not use `Console.ReadKey()` or `Console.KeyAvailable`, which compete with SimplePrompt for keys. Use a key hook.
+- Do not use `Console.Clear()`, `Console.SetCursorPosition()`, or escape sequences that move the cursor, because the cursor is tracked. Use `simpleConsole.Clear()`.
+- Use the `color` argument instead of `Console.ForegroundColor`, which would also color the prompt.
+- **Redirected input** (a file or a pipe) is ignored, so reads wait until text is queued or the read is canceled. If your program also accepts redirected input, check `Console.IsInputRedirected`, and read `Console.In` before accessing `SimpleConsole`.
+- **Redirected output** contains escape sequences, such as `\e[K` at the end of each line. Use `simpleConsole.UnderlyingTextWriter` for output that other programs read.
+
+**Reads and hooks**
+
+- Hooks run on the input worker. Return quickly, and never wait for a read, for example with `ReadLineAsync().Result`: it would not complete.
+- A hook may start a read without waiting for it. A key hook that does so should return `Handled`, or the nested read receives the key, too.
+- If a hook throws an exception, the task of the read fails with it. Cancellation and shutdown do not throw exceptions.
+- On Unix, do not wait for input while holding `lock (Console.Out)`: the read would not complete.
+
+**Limitations**
+
+- History, completion, and overwrite mode are not implemented.
+- Combining marks and variation selectors are displayed with the preceding character, but edited separately.
+- The terminal must support ANSI/VT escape sequences, like Windows Terminal and Linux/macOS terminals. In the classic Windows console, SimplePrompt enables them.
+
+## Other Information
+
+### Dependencies
+
+`Arc.Collections`, `Arc.Threading`, and `Arc.Unit` are installed with the package. SimplePrompt targets .NET 11 only.
+
+### NativeAOT
+
+SimplePrompt is compatible with trimming and NativeAOT. Publish on the target operating system with the [NativeAOT prerequisites](https://learn.microsoft.com/dotnet/core/deploying/native-aot/#prerequisites) installed:
 
 ```sh
-dotnet publish AotSmokeTest/AotSmokeTest.csproj -c Release -r win-x64 -o artifacts/aot -warnaserror
-./artifacts/aot/AotSmokeTest.exe
+dotnet publish -c Release -r win-x64 -p:PublishAot=true
 ```
 
-On Linux or macOS, publish for that platform and run `./artifacts/aot/AotSmokeTest`. Also verify terminal input, concurrent output, and redirected output through a pseudo-terminal:
+### Performance
 
-```sh
-python3 AotSmokeTest/terminal_test.py artifacts/aot/AotSmokeTest
-```
+- Input is polled every 10 milliseconds. On Unix, Escape takes about 100 milliseconds longer, to distinguish it from other key sequences.
+- Each update is written to the terminal at once, which avoids flicker. While editing, only the changed part is written.
+- Buffers are pooled. A read allocates its options copy, task, and result; editing and writing text or numbers normally do not allocate.
 
-CI defines NativeAOT jobs for Windows, Linux, and macOS. Unix input uses .NET's `System.Native` console functions; the pseudo-terminal checks exercise that integration and terminfo loading.
+### Renamed members
 
-## Testing and Coverage
+These members were renamed after version 0.27. See [SimplePrompt Rename](https://github.com/archi-Doc/SimplePrompt/blob/main/doc/SimplePrompt%20Rename.md) for details.
 
-Run from the repository root:
+| Old | New |
+| --- | --- |
+| `ReadLine()` | `ReadLineAsync()` |
+| `DefaultOptions` | `DefaultReadLineOptions` |
+| `EnqueueInput()` | `EnqueueLine()` |
+| `Clear(clearBuffer)` | `Clear(clearScreenBuffer)` |
+| `TextInputHook` | `SubmitHook` |
+| `MultilinePrompt` | `ContinuationPrompt` |
+
+### Build and test
+
+Use the .NET 11 SDK in the root of the [repository](https://github.com/archi-Doc/SimplePrompt):
 
 ```sh
 dotnet build -c Release
 dotnet test --project xUnitTest/xUnitTest.csproj -c Release
+```
+
+Measure the coverage of the library:
+
+```sh
 dotnet tool restore
 dotnet coverage collect -s xUnitTest/coverage.config.xml -f cobertura -o artifacts/coverage.cobertura.xml "dotnet xUnitTest/bin/Release/net11.0/xUnitTest.dll"
 ```
 
-The [coverage configuration](xUnitTest/coverage.config.xml) measures the SimplePrompt library. CI uploads the Cobertura report as the `code-coverage` artifact. Use the report's line and branch results to identify untested paths; the NativeAOT and pseudo-terminal checks above cover additional runtime integration.
-
-Tests of the singleton share a serialized fixture because it replaces process-wide streams; other display tests drive independent consoles without the input worker. Regression tests cover wrapped prompts, exact row boundaries, wide-character insertion, surrogate pairs, multiline resets, output formatting, and input validation. Display tests feed the output to an xterm-compatible screen model, including deferred wrapping at the right margin, and compare the rendered rows and cursor with the tracked state after randomized editing and window resizing, with and without terminals that rewrap their rows. Allocation tests check warmed-up validation and submission paths. Windows coverage cannot exercise Unix stdin, signals, or pseudo-terminal I/O; use the platform-specific CI jobs for those paths.
-
-On Linux or macOS, test the pseudo-terminal harness itself before running the native executable:
+Test the NativeAOT executable. On Linux and macOS, `terminal_test.py` also tests it in a pseudo-terminal:
 
 ```sh
-python3 -m unittest discover -s AotSmokeTest -p 'test_terminal_test.py'
+dotnet publish AotSmokeTest/AotSmokeTest.csproj -c Release -r linux-x64 -o artifacts/aot -warnaserror
+./artifacts/aot/AotSmokeTest
+python3 AotSmokeTest/terminal_test.py artifacts/aot/AotSmokeTest
 ```
 
-## Performance
-
-The input worker reuses one timer, including when an execution group is assigned. Input lines and rows are pooled. Row lookup and cursor restoration use binary search, short cursor sequences use stack buffers, and completed input is copied directly into its result string. Clearing an input line reuses its prompt rows; clearing multiline input removes lines from the end to avoid repeated list shifts.
-
-Queued text is inserted directly from its source span, avoiding staging copies and repeated layout passes. Each update, such as a key press or output above the prompt, is collected in a reused buffer and written to the terminal at once, which avoids flicker. While editing, the text before the change is not drawn again.
-
-Terminal capability initialization reads spans and avoids temporary arrays and concatenated modifier-name strings.
-
-Yes/no validation uses spans without temporary strings. Numeric and supported object output use span formatting; `StringBuilder` output uses stack or pooled buffers. Custom formatters that exceed the buffer fall back to their string representation. A read still allocates its options snapshot, completion task, and result; cold pools and large input may allocate additional storage.
-
-Run the allocation and throughput benchmarks with a null output sink:
+Run the benchmarks:
 
 ```sh
 dotnet run --project Benchmark/Benchmark.csproj -c Release -- --filter '*HotPathBenchmark*'
 ```
 
-These benchmarks run in process and exclude terminal rendering and the input polling delay. They measure yes/no validation, single-line submission, `StringBuilder` output, and an already boxed number. Measure real terminal workloads separately before drawing end-to-end latency conclusions.
+### Repository
 
-## Repository Projects
-
-| Project | Purpose |
+| Project | Contents |
 | --- | --- |
-| `SimplePrompt` | Library and XML API documentation. |
-| `QuickStart` | Interactive getting-started example. |
-| `Playground` / `Test` | Manual input, prompt, and integration experiments. |
-| `DelayTest` | Manual console timing experiments. |
-| `xUnitTest` | Automated tests and library coverage configuration. |
-| `AotSmokeTest` | NativeAOT, shutdown, and Unix terminal integration checks. |
-| `Benchmark` | Cursor access, output, and input allocation benchmarks. |
+| `SimplePrompt` | The library. |
+| `QuickStart` | A small interactive example. |
+| `Playground`, `Test`, `DelayTest` | Manual experiments. |
+| `xUnitTest` | Unit tests, including a terminal emulator that checks the displayed rows and cursor. |
+| `AotSmokeTest` | NativeAOT and terminal tests. CI runs them on Windows, Linux, and macOS. |
+| `Benchmark` | Benchmarks. |
+
+### License
+
+SimplePrompt is released under the [MIT License](https://github.com/archi-Doc/SimplePrompt/blob/main/LICENSE). [LICENSE.Full.md](https://github.com/archi-Doc/SimplePrompt/blob/main/LICENSE.Full.md) includes the licenses of third-party code.
